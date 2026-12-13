@@ -5,11 +5,11 @@
 //!   - **:8080** — the exec API the proxy routes external 443 to. `POST /exec`
 //!     takes the sandbox request JSON and returns a structured exec response.
 //!     `POST /mcp` relays one JSON-RPC message to a stdio MCP server it keeps running.
-//!   - **:9000** — the lifecycle hooks Lambda calls (`/run` mounts the workspace
-//!     S3 prefix; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
+//!     `POST /workspace/token` rewrites the token file the workspace mount reads.
+//!   - **:9000** — the lifecycle hooks Lambda calls (`/run` mounts the workspace's
+//!     Byeol disk; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
 //!     image-create time; both ports must be `EXPOSE`d in the Dockerfile.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
@@ -23,7 +23,7 @@ use axum::{
 use lambda_microvm_agent_sandbox::{
     burst,
     mcp::{McpHost, McpRequest},
-    mount::{self, MountCredentials, Workspace, CREDENTIALS_DIR, CREDENTIALS_PATH},
+    mount::{self, Mount, TokenPush, Workspace, TOKEN_PATH},
     run_exec, ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
 };
 use serde_json::{json, Value};
@@ -39,21 +39,25 @@ struct AppState {
     // Serialize execs: cpu_usec is a delta of a process-wide counter, so overlapping
     // children would corrupt each other's accounting. One exec at a time keeps it exact.
     exec_lock: Arc<Mutex<()>>,
-    // The workspace mount established by `/run`, so `/terminate` can flush it.
-    mount_point: Arc<Mutex<Option<String>>>,
-    // The workspace `/run` mounted, replayed by `/resume`: mountpoint-s3 does not
-    // survive the suspend snapshot, so a restored VM has to mount again.
-    workspace: Arc<Mutex<Option<Workspace>>>,
+    workspace: Arc<Mutex<WorkspaceMount>>,
     // Stdio MCP servers started by `/mcp`, alive for as long as the VM.
     mcp: Arc<McpHost>,
+}
+
+/// The workspace `/run` asked for and the mount serving it. `wanted` without `mounted` means the
+/// mount failed: namespaced execs are refused. Byeol survives the suspend snapshot and
+/// reconnects on its own, so `/resume` has nothing to do.
+#[derive(Default)]
+struct WorkspaceMount {
+    wanted: Option<Workspace>,
+    mounted: Option<Mount>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let state = AppState {
         exec_lock: Arc::new(Mutex::new(())),
-        mount_point: Arc::new(Mutex::new(None)),
-        workspace: Arc::new(Mutex::new(None)),
+        workspace: Arc::new(Mutex::new(WorkspaceMount::default())),
         mcp: Arc::new(McpHost::default()),
     };
     burst::spawn_sampler();
@@ -63,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(health))
         .route("/exec", post(exec_handler))
         .route("/mcp", post(mcp_handler))
-        .route(CREDENTIALS_PATH, post(put_credentials_handler))
+        .route(TOKEN_PATH, post(put_token_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state.clone());
 
@@ -102,13 +106,19 @@ async fn health() -> &'static str {
 
 /// `POST /exec` — parse the request, run it under the exec lock, return the result.
 /// Bad JSON yields a 200 + `ok:false` body so the harness gets a structured error
-/// rather than an HTTP failure.
+/// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount is down is
+/// refused: its writes would land on the bare directory under the mount point and be lost.
 async fn exec_handler(State(state): State<AppState>, body: String) -> Json<ExecResponse> {
     let req: ExecRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(e) => return Json(invalid_request(format!("invalid request json: {e}"))),
     };
     let _guard = state.exec_lock.lock().await;
+    let workspace = state.workspace.lock().await;
+    if req.namespace.is_some() && workspace.wanted.is_some() && workspace.mounted.is_none() {
+        return Json(invalid_request("the workspace is not mounted".to_string()));
+    }
+    drop(workspace);
     let mut response = run_exec(req).await;
     response.burst = Some(burst::totals());
     Json(response)
@@ -169,7 +179,7 @@ async fn ok_hook() -> StatusCode {
     StatusCode::OK
 }
 
-/// `/run` — mount the workspace S3 prefix (if the payload carries one). A mount
+/// `/run` — mount the workspace's Byeol disk (if the payload carries one). A mount
 /// failure returns 500 so the platform fails the run rather than dropping the agent
 /// into an unmounted local directory where writes would be silently lost.
 async fn run_hook(State(state): State<AppState>, body: String) -> (StatusCode, String) {
@@ -178,8 +188,7 @@ async fn run_hook(State(state): State<AppState>, body: String) -> (StatusCode, S
         Ok(None) => return (StatusCode::OK, String::new()),
         Err(e) => return hook_failed("/run", e),
     };
-    *state.workspace.lock().await = Some(workspace.clone());
-    match remount(&state, &workspace).await {
+    match mount_workspace(&state, workspace).await {
         Ok(point) => {
             eprintln!("/run: mounted workspace at {point}");
             (StatusCode::OK, String::new())
@@ -197,38 +206,72 @@ fn hook_failed(hook: &str, error: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
-/// `POST /workspace/credentials` — the harness replaces the mount's session before
-/// the current one expires. No remount: mountpoint-s3's `credential_process` reads
-/// the rewritten file on its next refresh.
-async fn put_credentials_handler(Json(creds): Json<MountCredentials>) -> (StatusCode, String) {
-    match mount::write_credentials(Path::new(CREDENTIALS_DIR), &creds).await {
+/// `POST /workspace/token` — the harness sends a fresh token before the mount's own expires.
+/// Only the token file changes: the mount reads it again before its token runs out.
+async fn put_token_handler(
+    State(state): State<AppState>,
+    Json(push): Json<TokenPush>,
+) -> (StatusCode, String) {
+    let current = state.workspace.lock().await;
+    let Some(mounted) = &current.mounted else {
+        return (StatusCode::CONFLICT, "no workspace is mounted".to_string());
+    };
+    match mount::write_token(&mounted.token_file, &push.token) {
         Ok(()) => (StatusCode::OK, String::new()),
-        Err(e) => hook_failed(CREDENTIALS_PATH, e),
+        Err(e) => hook_failed(TOKEN_PATH, e),
     }
 }
 
-/// Mount the workspace and record the mount point for `/terminate` to flush.
-async fn remount(state: &AppState, workspace: &Workspace) -> anyhow::Result<String> {
-    let point = mount::mount_workspace(workspace, Path::new(CREDENTIALS_DIR)).await?;
-    *state.mount_point.lock().await = Some(point.clone());
+/// Mount `workspace` unless it is mounted already. Holds the exec lock so no exec runs before
+/// the mount is up, and runs on its own task so a caller that hangs up cannot stop it halfway.
+async fn mount_workspace(state: &AppState, workspace: Workspace) -> anyhow::Result<String> {
+    let state = state.clone();
+    let task = tokio::spawn(async move {
+        let _exec = state.exec_lock.lock().await;
+        let mut current = state.workspace.lock().await;
+        if let Some(mounted) = &current.mounted {
+            return Ok(mounted.point.clone());
+        }
+        current.wanted = Some(workspace.clone());
+        let mounted = mount::mount(&workspace).await?;
+        let point = mounted.point.clone();
+        current.mounted = Some(mounted);
 
-    Ok(point)
+        Ok(point)
+    });
+
+    task.await?
 }
 
-/// `/suspend` — flush filesystem buffers before the snapshot. mountpoint-s3 uploads
-/// on file close so most data is already durable; the sync is a cheap backstop.
-async fn suspend_hook() -> StatusCode {
-    flush();
-    StatusCode::OK
-}
-
-/// `/terminate` — unmount the workspace to complete any in-flight uploads, then flush.
-async fn terminate_hook(State(state): State<AppState>) -> StatusCode {
-    if let Some(point) = state.mount_point.lock().await.take() {
-        mount::unmount(&point).await;
+/// `/suspend` — make the workspace durable on the Byeol server before the snapshot, then flush
+/// local filesystem buffers. The mount reconnects by itself after resume. Answers 500 when the
+/// server did not confirm the changes, so the platform is not told it may snapshot them safely.
+async fn suspend_hook(State(state): State<AppState>) -> (StatusCode, String) {
+    if let Some(mounted) = &state.workspace.lock().await.mounted {
+        if let Err(e) = mount::flush(&mounted.point).await {
+            return hook_failed("/suspend", e);
+        }
     }
     flush();
-    StatusCode::OK
+
+    (StatusCode::OK, String::new())
+}
+
+/// `/terminate` — flush and unmount the workspace so its last writes reach the server. Answers
+/// 500, with what may be lost, when the client could not confirm them. The mount stays in state
+/// until it does, so a retried `/terminate` checks the same client again instead of answering 200.
+async fn terminate_hook(State(state): State<AppState>) -> (StatusCode, String) {
+    let mut current = state.workspace.lock().await;
+    if let Some(mounted) = current.mounted.as_mut() {
+        if let Err(e) = mount::unmount(mounted).await {
+            return hook_failed("/terminate", e);
+        }
+        current.mounted = None;
+    }
+    drop(current);
+    flush();
+
+    (StatusCode::OK, String::new())
 }
 
 fn flush() {

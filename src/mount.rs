@@ -1,47 +1,54 @@
-//! S3 workspace mount for the `/run` lifecycle hook.
+//! Byeol workspace mount for the `/run` lifecycle hook.
 //!
-//! The harness delivers the mount target plus short-lived, namespace-scoped
-//! credentials in the MicroVM `runHookPayload` (the body of `POST /run`). We mount
-//! the bucket prefix at `{root}/{namespace}` with mountpoint-s3 so the exec
-//! engine's persistent-workspace path (`{workspace_root}/{namespace}`) lands on S3.
-//! This mirrors the daytona/workdir mount-s3 model: the harness's broad runtime
-//! credentials never reach the VM — only the prefix-scoped session credentials do,
-//! and any code the agent runs can read them, so nothing wider may be passed.
+//! The harness sends the workspace's Byeol disk, the server that holds it and a short-lived,
+//! disk-scoped token in the MicroVM `runHookPayload` (the body of `POST /run`). `/run` writes
+//! the token to a 0600 file on VM-local disk and starts `byeol mount --token-file` on
+//! `{root}/{namespace}`, so the exec engine's persistent-workspace path
+//! (`{workspace_root}/{namespace}`) lands on the disk. The token never reaches a log, an
+//! argument or an environment. Any code the agent runs as root can still read the file, so the
+//! token must stay scoped to this one disk.
 //!
-//! Those sessions expire in an hour, which a persistent VM outlives. So mountpoint-s3
-//! never gets the keys directly: it reads them through a `credential_process` that
-//! prints a local file, which `/run` writes at boot and the harness rewrites through
-//! `POST /workspace/credentials`. The process is local, so it works during the
-//! boot-time `/run` when no network endpoint is reachable, and the AWS CRT's
-//! credential cache re-runs it as the session nears expiry. A mount given static
-//! env keys instead keeps them for its whole life and fails with EIO an hour in.
-//!
-//! The mount prefix already encodes the namespace (`<prefix>/<namespace>/`), and the
-//! local mount point also ends in the namespace, so the two stay aligned with the
-//! exec engine's independent `{root}/{namespace}` join — no double-prefixing.
+//! `byeol mount` reads the token file again on every reconnect (after a network blip or a
+//! resume from suspend) and shortly before its token expires, then reconnects with the new one.
+//! `POST /workspace/token` only replaces the file, so a fresh token reaches the live mount with
+//! no flush and no remount.
 
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use serde::Deserialize;
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
-/// Path the harness posts refreshed mount credentials to.
-pub const CREDENTIALS_PATH: &str = "/workspace/credentials";
+/// Path the harness posts a fresh mount token to.
+pub const TOKEN_PATH: &str = "/workspace/token";
 
-/// Where the mount's credentials and the AWS config naming them live. Outside every
-/// workspace, so they never sync to S3.
-pub const CREDENTIALS_DIR: &str = "/run/sandbox-mount";
+/// Where each mount keeps its data cache and log. VM-local disk, outside every workspace.
+pub const STATE_DIR: &str = "/var/lib/byeol";
 
-const AWS_CONFIG_FILE: &str = "aws-config";
-const CREDENTIALS_FILE: &str = "credentials.json";
+const BYEOL_BINARY: &str = "byeol";
+// The hook timeouts are 10 s (`suspendTimeoutInSeconds`, `terminateTimeoutInSeconds`).
+const EXIT_WAIT: Duration = Duration::from_secs(4);
+const FLUSH_RETRY: Duration = Duration::from_millis(250);
+const LOG_TAIL_LINES: usize = 3;
+const MOUNT_POLL: Duration = Duration::from_millis(100);
+const MOUNT_WAIT: Duration = Duration::from_secs(15);
+const SUSPEND_FLUSH_WAIT: Duration = Duration::from_secs(8);
+const UNMOUNT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks the filesystem at a mount root to make every change durable. Blocking.
+type SyncFn = fn(&Path) -> std::io::Result<()>;
 
 /// Body of `POST /aws/lambda-microvms/runtime/v1/run`. Lambda does not spread what
 /// we handed `RunMicrovm` at the top level — it nests it under `runHookPayload`, as a
 /// JSON *string*, beside `microvmId`. Reading only a top-level `workspace` made every
 /// mount a silent no-op: the hook found nothing to do and answered 200.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RunHookPayload {
     #[serde(default)]
     pub workspace: Option<Workspace>,
@@ -49,51 +56,40 @@ pub struct RunHookPayload {
     pub run_hook_payload: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// The workspace `/run` mounts: Byeol disk `byeol.disk` at `{root}/{namespace}`.
+#[derive(Clone, Deserialize)]
 pub struct Workspace {
     pub namespace: String,
     pub root: String,
-    pub mount: Mount,
+    pub byeol: Byeol,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// How to reach the disk. No `Debug`, so the token cannot reach a log by accident.
+#[derive(Clone, Deserialize)]
+pub struct Byeol {
+    /// `host:port` of the Byeol server.
+    pub server: String,
+    #[serde(default)]
+    pub tls: bool,
+    pub disk: String,
+    /// HMAC token for `disk`, minted by the harness. Written to the mount's token file.
+    pub token: String,
+}
+
+/// Body of `POST /workspace/token`: a fresh token for the disk `/run` mounted.
+#[derive(Deserialize)]
+pub struct TokenPush {
+    pub token: String,
+}
+
+/// A running `byeol mount`, held so the hooks can flush it, stop it and hand it new tokens.
 pub struct Mount {
-    pub bucket: String,
-    pub prefix: String,
-    #[serde(default)]
-    pub region: Option<String>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    /// Short-lived STS credentials scoped to `bucket/prefix*`. Absent => fall back to
-    /// mountpoint-s3's default chain (the MicroVM execution role via IMDSv2).
-    #[serde(default)]
-    pub env: Option<MountCredentials>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct MountCredentials {
-    #[serde(rename = "AWS_ACCESS_KEY_ID")]
-    pub access_key_id: String,
-    #[serde(rename = "AWS_SECRET_ACCESS_KEY")]
-    pub secret_access_key: String,
-    #[serde(rename = "AWS_SESSION_TOKEN")]
-    pub session_token: String,
-    /// RFC3339 expiry. Drives the credential cache's refresh clock; without it the
-    /// session reads as non-expiring and is never re-fetched.
-    #[serde(rename = "AWS_CREDENTIAL_EXPIRATION", default)]
-    pub expiration: Option<String>,
-}
-
-/// What a `credential_process` prints, in the AWS CLI's documented shape.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct ProcessCredentials<'a> {
-    version: u8,
-    access_key_id: &'a str,
-    secret_access_key: &'a str,
-    session_token: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expiration: Option<String>,
+    pub point: String,
+    pub token_file: PathBuf,
+    child: Child,
+    log: PathBuf,
+    /// SIGTERM was sent: a client shipping after it unmounted is not signalled again.
+    signalled: bool,
 }
 
 /// Local mount point for a workspace: `{root}/{namespace}` with `root`'s trailing
@@ -124,108 +120,234 @@ pub fn parse_payload(body: &str) -> anyhow::Result<Option<Workspace>> {
     Ok(inner.workspace)
 }
 
-/// Mount `ws.mount.bucket` at `{root}/{namespace}` via mountpoint-s3. Idempotent:
-/// `/run` may be retried, and a path already mounted is left as-is.
-pub async fn mount_workspace(ws: &Workspace, credentials_dir: &Path) -> anyhow::Result<String> {
+/// Start `byeol mount` for `ws` and return once the disk is mounted. The process runs in its
+/// own process group and outlives the hook. Fails, with the tail of its log, when it exits or
+/// is not mounted within `MOUNT_WAIT`.
+pub async fn mount(ws: &Workspace) -> anyhow::Result<Mount> {
     let point = mount_point(&ws.root, &ws.namespace);
     tokio::fs::create_dir_all(&point)
         .await
         .with_context(|| format!("create mount dir {point}"))?;
-    // Before the mounted check: a retried `/run` still leaves the freshest session.
-    if let Some(creds) = &ws.mount.env {
-        write_credentials(credentials_dir, creds).await?;
-    }
-
-    if is_mounted(&point).await {
-        return Ok(point);
-    }
-
-    let mut cmd = Command::new("mount-s3");
-    cmd.arg(&ws.mount.bucket)
-        .arg(&point)
-        .arg("--prefix")
-        .arg(&ws.mount.prefix)
-        .arg("--allow-delete")
-        .arg("--allow-overwrite");
-    if let Some(region) = &ws.mount.region {
-        cmd.arg("--region").arg(region);
-    }
-    if let Some(endpoint) = &ws.mount.endpoint {
-        cmd.arg("--endpoint-url").arg(endpoint);
-    }
-
-    // Clear inherited env so only the scoped mount credentials reach mountpoint-s3.
-    cmd.env_clear()
-        .envs(mount_env(ws.mount.env.as_ref().map(|_| credentials_dir)));
-
-    let output = cmd.output().await.context("spawn mount-s3")?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "mount-s3 failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    // mount-s3 daemonizes, so a zero exit only means the parent forked cleanly.
-    // Assert the mount is really live rather than let the agent write to the plain
-    // directory underneath it, where every file would be silently lost.
-    if !is_mounted(&point).await {
-        return Err(anyhow!("mount-s3 exited 0 but {point} is not a mountpoint"));
-    }
-
-    Ok(point)
-}
-
-/// Environment for mount-s3. With scoped credentials, only `AWS_CONFIG_FILE`: static
-/// keys in the environment would win the provider chain and never refresh. Without
-/// them, the default chain resolves the MicroVM execution role.
-pub fn mount_env(credentials_dir: Option<&Path>) -> Vec<(&'static str, String)> {
-    let mut env = vec![
-        ("HOME", "/root".to_string()),
-        ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
-    ];
-    if let Some(dir) = credentials_dir {
-        env.push((
-            "AWS_CONFIG_FILE",
-            dir.join(AWS_CONFIG_FILE).display().to_string(),
-        ));
-    }
-
-    env
-}
-
-/// Stock the files mountpoint-s3's `credential_process` reads. Each file is replaced
-/// by rename, so a refresh racing a read sees the old session or the new one, never
-/// half of either.
-pub async fn write_credentials(dir: &Path, creds: &MountCredentials) -> anyhow::Result<()> {
-    tokio::fs::create_dir_all(dir)
+    tokio::fs::create_dir_all(STATE_DIR)
         .await
-        .with_context(|| format!("create credentials dir {}", dir.display()))?;
-    tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
-    let credentials = ProcessCredentials {
-        version: 1,
-        access_key_id: &creds.access_key_id,
-        secret_access_key: &creds.secret_access_key,
-        session_token: &creds.session_token,
-        expiration: creds.expiration.as_deref().map(whole_seconds),
+        .with_context(|| format!("create {STATE_DIR}"))?;
+    // A mount left by an earlier server process: let it finish on its own, off this path.
+    detach(&point);
+    let token_file = token_path(&ws.namespace);
+    write_token(&token_file, &ws.byeol.token)?;
+    let log = log_path(&ws.namespace);
+    // Append: a mount left by an earlier server process may still be writing its last lines.
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .with_context(|| format!("open {}", log.display()))?;
+    let mut child = mount_command(ws, &point, &token_file, Path::new(STATE_DIR))
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file)
+        .spawn()
+        .context("spawn byeol mount")?;
+    let deadline = Instant::now() + MOUNT_WAIT;
+    loop {
+        if is_mounted(&point).await {
+            return Ok(Mount {
+                point,
+                token_file,
+                child,
+                log,
+                signalled: false,
+            });
+        }
+        let exited = child.try_wait()?;
+        if exited.is_some() || Instant::now() >= deadline {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            detach(&point);
+            let how = exited.map_or("did not mount in time".to_string(), |status| {
+                format!("exited ({status})")
+            });
+            return Err(anyhow!(
+                "byeol mount of {point} {how}: {}",
+                log_tail(&log).await
+            ));
+        }
+        sleep(MOUNT_POLL).await;
+    }
+}
+
+/// The `byeol mount` command for `ws` at `point`, reading its token from `token_file` and
+/// caching under `state_dir`. The environment is cleared, so nothing inherited rides along.
+pub fn mount_command(ws: &Workspace, point: &str, token_file: &Path, state_dir: &Path) -> Command {
+    let mut cmd = Command::new(BYEOL_BINARY);
+    cmd.arg("mount").arg("--server").arg(&ws.byeol.server);
+    if ws.byeol.tls {
+        cmd.arg("--tls");
+    }
+    cmd.arg("--token-file")
+        .arg(token_file)
+        .arg("--cache-dir")
+        .arg(state_dir.join(format!("{}.cache", ws.namespace)))
+        .arg(point)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdin(Stdio::null())
+        // Its own group: a signal meant for the server's group must not end the mount uncleanly.
+        .process_group(0);
+
+    cmd
+}
+
+/// Replace `path` with a file that holds `token` and only its owner can read. Written beside it
+/// and renamed over it, so the mount never reads half a token.
+pub fn write_token(path: &Path, token: &str) -> anyhow::Result<()> {
+    let next = path.with_extension("token.new");
+    let _ = std::fs::remove_file(&next);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&next)
+        .with_context(|| format!("create {}", next.display()))?;
+    writeln!(file, "{token}").with_context(|| format!("write {}", next.display()))?;
+    std::fs::rename(&next, path).with_context(|| format!("replace {}", path.display()))?;
+
+    Ok(())
+}
+
+/// Make everything written to the mount durable on the server before `/suspend` returns. Ok only
+/// when the client confirmed it; an error means changes may sit only in the client's backlog.
+pub async fn flush(point: &str) -> anyhow::Result<()> {
+    flush_with(point, SUSPEND_FLUSH_WAIT, sync_root).await
+}
+
+/// Flush, then ask `byeol mount` to unmount (SIGTERM) and wait for it to exit. Ok only when the
+/// client confirmed every change on the server: by a flush, or by exiting cleanly, which it does
+/// only once it shipped everything. A client that exits with an error has logged `NOT SHIPPED`
+/// or a lost lease, and the error carries that line. A client still running is left mounted, so
+/// it keeps shipping until the VM ends, unless its changes were already flushed. On an error the
+/// caller keeps `mount` and may call again: that checks the same client, and never confirms more.
+pub async fn unmount(mount: &mut Mount) -> anyhow::Result<()> {
+    unmount_with(mount, UNMOUNT_FLUSH_WAIT, EXIT_WAIT, sync_root).await
+}
+
+/// Run `sync` on `point` until it succeeds or `wait` runs out. A failed sync leaves the changes
+/// queued in the client, so it is tried again. One that has not returned is still in the
+/// client's queue, so it is waited on, not sent again.
+async fn flush_with(point: &str, wait: Duration, sync: SyncFn) -> anyhow::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let root = PathBuf::from(point);
+        let work = tokio::task::spawn_blocking(move || sync(&root));
+        let error = match timeout_at(deadline, work).await {
+            Ok(Ok(Ok(()))) => return Ok(()),
+            Ok(Ok(Err(error))) => anyhow::Error::from(error),
+            Ok(Err(joined)) => anyhow::Error::from(joined),
+            Err(_) => {
+                return Err(anyhow!(
+                    "the Byeol server did not confirm the changes in {point} within {wait:?}"
+                ))
+            }
+        };
+        if Instant::now() + FLUSH_RETRY >= deadline {
+            return Err(error.context(format!("flush {point} for {wait:?}")));
+        }
+        sleep(FLUSH_RETRY).await;
+    }
+}
+
+/// `stop_with`, then the token file goes, whatever came of it: no copy outlives the mount.
+async fn unmount_with(
+    mount: &mut Mount,
+    flush_wait: Duration,
+    exit_wait: Duration,
+    sync: SyncFn,
+) -> anyhow::Result<()> {
+    let stopped = stop_with(mount, flush_wait, exit_wait, sync).await;
+    for path in [
+        mount.token_file.clone(),
+        mount.token_file.with_extension("token.new"),
+    ] {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("byeol: could not remove {}: {error}", path.display());
+            }
+        }
+    }
+
+    stopped
+}
+
+async fn stop_with(
+    mount: &mut Mount,
+    flush_wait: Duration,
+    exit_wait: Duration,
+    sync: SyncFn,
+) -> anyhow::Result<()> {
+    let point = mount.point.clone();
+    if let Some(status) = mount.child.try_wait()? {
+        return exited(mount, status).await;
+    }
+    // Signalled, the client unmounts first and ships after: its point is a bare directory then.
+    let flushed = if mount.signalled && !is_mounted(&point).await {
+        Err(anyhow!(
+            "byeol mount of {point} is unmounted and still shipping"
+        ))
+    } else {
+        flush_with(&point, flush_wait, sync).await
     };
-    let credentials_file = dir.join(CREDENTIALS_FILE);
-    write_private(&credentials_file, &serde_json::to_vec(&credentials)?).await?;
-    let config = format!(
-        "[default]\ncredential_process = /bin/cat {}\n",
-        credentials_file.display()
-    );
-
-    write_private(&dir.join(AWS_CONFIG_FILE), config.as_bytes()).await
+    if let Err(error) = &flushed {
+        eprintln!("byeol: {error:#}");
+    }
+    if let (false, Some(pid)) = (mount.signalled, mount.child.id()) {
+        // SAFETY: kill only sends a signal to the mount process this struct owns.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        mount.signalled = true;
+    }
+    match (timeout(exit_wait, mount.child.wait()).await, flushed) {
+        (Ok(Ok(status)), _) => exited(mount, status).await,
+        (Ok(Err(error)), _) => Err(anyhow::Error::from(error).context("wait for byeol mount")),
+        (Err(_), Ok(())) => {
+            eprintln!("byeol: {point} flushed but still busy after {exit_wait:?}, detached");
+            detach(&point);
+            Ok(())
+        }
+        (Err(_), Err(error)) => Err(error.context(format!(
+            "byeol mount of {point} still running after {exit_wait:?}, its changes may be lost"
+        ))),
+    }
 }
 
-/// Best-effort unmount, used by `/terminate` to flush mountpoint-s3's in-flight
-/// uploads before the VM is destroyed. Never fails the caller.
-pub async fn unmount(point: &str) {
-    let _ = Command::new("umount").arg(point).output().await;
+/// Lazily unmount `point` (`MNT_DETACH`). A no-op when nothing is mounted there.
+fn detach(point: &str) {
+    let Ok(path) = std::ffi::CString::new(point) else {
+        return;
+    };
+    // SAFETY: umount2 reads the NUL-terminated path and changes no memory of ours.
+    unsafe {
+        libc::umount2(path.as_ptr(), libc::MNT_DETACH);
+    }
 }
 
-/// True if `point` is already a mount point (so `/run` retries don't double-mount).
+/// Ok when the client exited cleanly, which it does only once it shipped everything. Otherwise
+/// the error carries its last log lines and a mount it left behind is detached.
+async fn exited(mount: &Mount, status: std::process::ExitStatus) -> anyhow::Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    if is_mounted(&mount.point).await {
+        detach(&mount.point);
+    }
+
+    Err(anyhow!(
+        "byeol mount of {} exited ({status}): {}",
+        mount.point,
+        log_tail(&mount.log).await
+    ))
+}
+
+/// True if `point` is a live mount point (a dead FUSE mount answers ENOTCONN and is not).
 async fn is_mounted(point: &str) -> bool {
     Command::new("mountpoint")
         .arg("-q")
@@ -236,105 +358,57 @@ async fn is_mounted(point: &str) -> bool {
         .unwrap_or(false)
 }
 
-// JavaScript's `toISOString` adds milliseconds. Keep the plain RFC3339 form the
-// AWS CLI's `credential_process` examples use, so no parser has to handle them.
-fn whole_seconds(expiration: &str) -> String {
-    match (expiration.find('.'), expiration.rfind('Z')) {
-        (Some(dot), Some(zone)) if dot < zone => {
-            format!("{}{}", &expiration[..dot], &expiration[zone..])
-        }
-        _ => expiration.to_string(),
+/// `syncfs` hands the kernel's dirty pages to the client, and an `fsync` of the root asks the
+/// client to ship every change and answer only once the server has it on stable storage.
+fn sync_root(root: &Path) -> std::io::Result<()> {
+    let dir = std::fs::File::open(root)?;
+    // SAFETY: syncfs only reads the open descriptor `dir` owns.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+
+    dir.sync_all()
 }
 
-async fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let staged = PathBuf::from(format!("{}.tmp", path.display()));
-    tokio::fs::write(&staged, contents)
-        .await
-        .with_context(|| format!("write {}", staged.display()))?;
-    tokio::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).await?;
-    tokio::fs::rename(&staged, path)
-        .await
-        .with_context(|| format!("replace {}", path.display()))?;
+fn log_path(namespace: &str) -> PathBuf {
+    Path::new(STATE_DIR).join(format!("{namespace}.log"))
+}
 
-    Ok(())
+fn token_path(namespace: &str) -> PathBuf {
+    Path::new(STATE_DIR).join(format!("{namespace}.token"))
+}
+
+async fn log_tail(log: &Path) -> String {
+    let text = tokio::fs::read_to_string(log).await.unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+
+    lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].join(" | ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn session(access_key_id: &str) -> MountCredentials {
-        MountCredentials {
-            access_key_id: access_key_id.to_string(),
-            secret_access_key: "secret".to_string(),
-            session_token: "token".to_string(),
-            expiration: Some("2026-09-17T14:00:00.000Z".to_string()),
+    const NS: &str = "fs-0123456789abcdef0123456789abcdef01234567";
+
+    fn workspace(tls: bool) -> Workspace {
+        Workspace {
+            namespace: NS.to_string(),
+            root: "/mnt/workspaces".to_string(),
+            byeol: Byeol {
+                server: "byeol.example.com:7000".to_string(),
+                tls,
+                disk: NS.to_string(),
+                token: "v1.claims.mac".to_string(),
+            },
         }
     }
 
-    // What mountpoint-s3 gets when it asks for credentials: the configured
-    // `credential_process`, run the way the CRT runs it.
-    async fn run_credential_process(dir: &Path) -> serde_json::Value {
-        let config = tokio::fs::read_to_string(dir.join(AWS_CONFIG_FILE))
-            .await
-            .expect("config");
-        let command = config
-            .lines()
-            .find_map(|line| line.strip_prefix("credential_process = "))
-            .expect("credential_process line");
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .await
-            .expect("run credential_process");
-
-        serde_json::from_slice(&output.stdout).expect("process output json")
-    }
-
-    // The mount outlives its one-hour session, so it must not pin static keys: they
-    // would win the provider chain and the refreshed session would never be read.
-    #[test]
-    fn mount_env_reads_scoped_credentials_through_the_config_file() {
-        let env = mount_env(Some(Path::new("/run/sandbox-mount")));
-
-        assert!(env.iter().all(|(name, _)| !name.starts_with("AWS_ACCESS")
-            && !name.starts_with("AWS_SECRET")
-            && *name != "AWS_SESSION_TOKEN"));
-        assert!(env.contains(&(
-            "AWS_CONFIG_FILE",
-            "/run/sandbox-mount/aws-config".to_string()
-        )));
-        assert!(mount_env(None)
-            .iter()
-            .all(|(name, _)| !name.starts_with("AWS_")));
-    }
-
-    #[tokio::test]
-    async fn a_refreshed_session_reaches_the_credential_process() {
-        let dir = std::env::temp_dir().join(format!("sandbox-mount-{}", uuid::Uuid::new_v4()));
-
-        write_credentials(&dir, &session("AKIA_BOOT"))
-            .await
-            .expect("write boot");
-        let boot = run_credential_process(&dir).await;
-        write_credentials(&dir, &session("AKIA_REFRESHED"))
-            .await
-            .expect("write refresh");
-        let refreshed = run_credential_process(&dir).await;
-
-        assert_eq!(boot["Version"], 1);
-        assert_eq!(boot["AccessKeyId"], "AKIA_BOOT");
-        assert_eq!(boot["SessionToken"], "token");
-        assert_eq!(boot["Expiration"], "2026-09-17T14:00:00Z");
-        assert_eq!(refreshed["AccessKeyId"], "AKIA_REFRESHED");
-        let mode = std::fs::metadata(dir.join(CREDENTIALS_FILE))
-            .expect("stat")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -350,34 +424,135 @@ mod tests {
     }
 
     #[test]
-    fn parses_workspace_payload_with_credentials() {
-        let body = r#"{
+    fn the_mount_command_dials_the_server_and_reads_the_token_file() {
+        let point = format!("/mnt/workspaces/{NS}");
+        let token = token_path(NS);
+        let state = Path::new("/var/lib/byeol");
+        let plain = mount_command(&workspace(false), &point, &token, state);
+        let tls = mount_command(&workspace(true), &point, &token, state);
+
+        assert_eq!(plain.as_std().get_program(), "byeol");
+        assert_eq!(
+            args(&plain),
+            [
+                "mount",
+                "--server",
+                "byeol.example.com:7000",
+                "--token-file",
+                &format!("/var/lib/byeol/{NS}.token"),
+                "--cache-dir",
+                &format!("/var/lib/byeol/{NS}.cache"),
+                &point,
+            ]
+        );
+        assert_eq!(args(&tls)[3], "--tls");
+        assert_eq!(args(&tls).len(), 9);
+    }
+
+    // The real client refuses BYEOL_TOKEN next to --token-file, and nothing inherited from the
+    // server rides along.
+    #[test]
+    fn the_mount_gets_no_token_in_its_environment_or_arguments() {
+        let cmd = mount_command(
+            &workspace(false),
+            "/w",
+            Path::new("/var/lib/byeol/w.token"),
+            Path::new("/var/lib/byeol"),
+        );
+        let env: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            env,
+            [(
+                "PATH".to_string(),
+                Some("/usr/local/bin:/usr/bin:/bin".to_string())
+            )]
+        );
+        assert!(!args(&cmd).iter().any(|arg| arg.contains("v1.claims.mac")));
+    }
+
+    #[test]
+    fn the_token_file_is_replaced_whole_and_only_its_owner_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("byeol-token-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("temp dir");
+        let path = dir.join("fs-abc.token");
+        // A temp file left by a crash, readable by all, must not lend the token its mode.
+        let stale = path.with_extension("token.new");
+        std::fs::write(&stale, "stale").expect("stale temp");
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        write_token(&path, "v1.first.mac").expect("first");
+        write_token(&path, "v1.second.mac").expect("second");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        let entries = std::fs::read_dir(&dir).expect("list").count();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert_eq!(text, "v1.second.mac\n");
+        assert_eq!(mode, 0o600);
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn a_token_push_carries_only_the_token() {
+        let push: TokenPush = serde_json::from_str(r#"{"token":"v1.a.b"}"#).expect("parse");
+
+        assert_eq!(push.token, "v1.a.b");
+    }
+
+    #[test]
+    fn parses_a_byeol_workspace_payload() {
+        let body = serde_json::json!({
             "workspace": {
-                "namespace": "fs-0123456789abcdef0123456789abcdef01234567",
+                "namespace": NS,
                 "root": "/mnt/workspaces",
-                "mount": {
-                    "bucket": "my-bucket",
-                    "prefix": "sandbox/fs-0123456789abcdef0123456789abcdef01234567/",
-                    "region": "us-east-1",
-                    "env": {
-                        "AWS_ACCESS_KEY_ID": "AKIA",
-                        "AWS_SECRET_ACCESS_KEY": "secret",
-                        "AWS_SESSION_TOKEN": "token"
-                    }
+                "byeol": {
+                    "server": "byeol.example.com:443",
+                    "tls": true,
+                    "disk": format!("{NS}-0123456789abcdef0123"),
+                    "token": "v1.a.b"
                 }
             },
             "microvmId": "microvm-123"
-        }"#;
-        let payload: RunHookPayload = serde_json::from_str(body).expect("parse");
-        let ws = payload.workspace.expect("workspace present");
-        assert_eq!(ws.mount.bucket, "my-bucket");
-        assert_eq!(ws.mount.region.as_deref(), Some("us-east-1"));
-        assert!(ws.mount.endpoint.is_none());
-        assert_eq!(ws.mount.env.as_ref().unwrap().access_key_id, "AKIA");
+        })
+        .to_string();
+        let ws = parse_payload(&body).expect("parse").expect("workspace");
+
+        assert_eq!(ws.byeol.server, "byeol.example.com:443");
+        assert!(ws.byeol.tls);
+        assert_eq!(ws.byeol.disk, format!("{NS}-0123456789abcdef0123"));
+        assert_eq!(ws.byeol.token, "v1.a.b");
         assert_eq!(
             mount_point(&ws.root, &ws.namespace),
-            "/mnt/workspaces/fs-0123456789abcdef0123456789abcdef01234567"
+            format!("/mnt/workspaces/{NS}")
         );
+    }
+
+    #[test]
+    fn tls_defaults_to_off() {
+        let body = r#"{"workspace":{"namespace":"fs-abc","root":"/w","byeol":{"server":"10.0.0.1:7000","disk":"fs-abc","token":"t"}}}"#;
+        let ws = parse_payload(body).expect("parse").expect("workspace");
+
+        assert!(!ws.byeol.tls);
+    }
+
+    // The old mount-s3 shape must fail the hook, not mount nothing and answer 200.
+    #[test]
+    fn a_payload_without_byeol_fails_loudly() {
+        let body = r#"{"workspace":{"namespace":"fs-abc","root":"/w","mount":{"bucket":"b","prefix":"fs-abc/"}}}"#;
+
+        assert!(parse_payload(body).is_err());
     }
 
     #[test]
@@ -391,11 +566,12 @@ mod tests {
     // workspace mount into a silent no-op that still answered 200.
     #[test]
     fn parses_the_payload_lambda_nests_as_a_string() {
-        let inner = r#"{"workspace":{"namespace":"fs-abc","root":"/mnt/workspaces","mount":{"bucket":"b","prefix":"fs-abc/"}}}"#;
+        let inner = r#"{"workspace":{"namespace":"fs-abc","root":"/mnt/workspaces","byeol":{"server":"h:1","disk":"fs-abc","token":"t"}}}"#;
         let body =
             serde_json::json!({ "microvmId": "microvm-1", "runHookPayload": inner }).to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
-        assert_eq!(ws.mount.bucket, "b");
+
+        assert_eq!(ws.byeol.server, "h:1");
         assert_eq!(
             mount_point(&ws.root, &ws.namespace),
             "/mnt/workspaces/fs-abc"
@@ -410,18 +586,198 @@ mod tests {
                 "workspace": {
                     "namespace": "fs-abc",
                     "root": "/mnt/workspaces",
-                    "mount": { "bucket": "b", "prefix": "fs-abc/" }
+                    "byeol": { "server": "h:1", "disk": "fs-abc", "token": "t" }
                 }
             }
         })
         .to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
-        assert_eq!(ws.mount.bucket, "b");
+
+        assert_eq!(ws.byeol.disk, "fs-abc");
     }
 
     #[test]
     fn a_malformed_nested_payload_fails_loudly() {
         let body = serde_json::json!({ "runHookPayload": "{not json" }).to_string();
+
         assert!(parse_payload(&body).is_err());
+    }
+
+    const SHORT: Duration = Duration::from_millis(600);
+
+    fn sync_ok(_: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    // What fsync of the root answers when the client could not ship: EIO, changes kept queued.
+    fn sync_refused(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    // An unreachable server: the client retries forever, so fsync of the root never returns.
+    fn sync_hangs(_: &Path) -> std::io::Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    }
+
+    // A stand-in for `byeol mount` that does `on_term` on SIGTERM, and the temp dir it lives in.
+    // Returns once its trap is set, so a SIGTERM sent right away does not kill it outright.
+    async fn fake_mount(on_term: &str) -> (Mount, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("byeol-mount-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("temp dir");
+        let log = dir.join("mount.log");
+        let log_file = std::fs::File::create(&log).expect("log");
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "trap '{on_term}' TERM; echo ready; while :; do sleep 0.05; done"
+            ))
+            .stdout(log_file.try_clone().expect("log fd"))
+            .stderr(log_file)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fake byeol");
+        let point = dir.join("point");
+        std::fs::create_dir(&point).expect("point");
+        while !log_tail(&log).await.contains("ready") {
+            sleep(MOUNT_POLL).await;
+        }
+
+        let mount = Mount {
+            point: point.to_string_lossy().into_owned(),
+            token_file: dir.join("w.token"),
+            child,
+            log,
+            signalled: false,
+        };
+
+        (mount, dir)
+    }
+
+    #[tokio::test]
+    async fn a_flush_the_client_confirms_succeeds() {
+        assert!(flush_with("/", SHORT, sync_ok).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_flush_the_server_refuses_is_retried_then_fails() {
+        let started = Instant::now();
+        let error = flush_with("/w", SHORT, sync_refused)
+            .await
+            .expect_err("refused");
+
+        assert!(started.elapsed() >= FLUSH_RETRY);
+        assert!(format!("{error:#}").contains("flush /w"));
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_never_returns_fails_at_its_deadline() {
+        let started = Instant::now();
+        let error = flush_with("/w", SHORT, sync_hangs)
+            .await
+            .expect_err("timed out");
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(format!("{error:#}").contains("did not confirm"));
+    }
+
+    #[tokio::test]
+    async fn an_unmount_the_client_confirms_succeeds() {
+        let (mut mount, dir) = fake_mount("exit 0").await;
+        let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        unmounted.expect("confirmed");
+    }
+
+    #[tokio::test]
+    async fn an_unmount_removes_the_token_file_even_when_it_fails() {
+        let (mut mount, dir) = fake_mount("exit 3").await;
+        write_token(&mount.token_file, "v1.claims.signature").expect("token");
+        let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
+        let left = mount.token_file.exists();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert!(unmounted.is_err());
+        assert!(!left);
+    }
+
+    // Server unreachable at the last ship: the client exits non-zero after its NOT SHIPPED line.
+    #[tokio::test]
+    async fn an_unmount_that_loses_changes_fails_with_the_clients_report() {
+        let (mut mount, dir) = fake_mount(
+            "echo byeol: NOT SHIPPED: 12 bytes of file data and 1 metadata changes were lost >&2; exit 1",
+        )
+        .await;
+        let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_refused).await;
+        // A retried /terminate must not read the dead client as a clean unmount.
+        let retried = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = unmounted.expect_err("not shipped");
+        let again = retried.expect_err("still not shipped");
+
+        assert!(format!("{error:#}").contains("NOT SHIPPED: 12 bytes"));
+        assert!(format!("{again:#}").contains("NOT SHIPPED: 12 bytes"));
+    }
+
+    // SIGTERM unmounts at once and the client ships after. The retry must not flush the bare
+    // directory left at the point: it waits for the client and fails while it still runs.
+    #[tokio::test]
+    async fn a_retried_unmount_waits_for_the_client_instead_of_flushing_the_point() {
+        let (mut mount, dir) = fake_mount("").await;
+        let first = unmount_with(&mut mount, SHORT, SHORT, sync_hangs).await;
+        let retried = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = retried.expect_err("still shipping");
+
+        assert!(first.is_err());
+        assert!(format!("{error:#}").contains("still shipping"));
+        assert!(format!("{error:#}").contains("still running"));
+    }
+
+    #[tokio::test]
+    async fn a_retried_unmount_succeeds_once_the_client_exits_cleanly() {
+        let (mut mount, dir) = fake_mount("sleep 1; exit 0").await;
+        let first = unmount_with(&mut mount, SHORT, SHORT, sync_hangs).await;
+        let retried = unmount_with(&mut mount, SHORT, Duration::from_secs(3), sync_hangs).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert!(first.is_err());
+        retried.expect("shipped and exited");
+    }
+
+    #[tokio::test]
+    async fn an_unmount_that_times_out_unflushed_fails() {
+        let (mut mount, dir) = fake_mount("").await;
+        let started = Instant::now();
+        let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_hangs).await;
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = unmounted.expect_err("timed out");
+
+        assert!(elapsed < Duration::from_secs(3));
+        assert!(format!("{error:#}").contains("still running"));
+        assert!(format!("{error:#}").contains("did not confirm"));
+    }
+
+    // Flushed before SIGTERM, so a client kept busy by an open file does not mean loss.
+    #[tokio::test]
+    async fn an_unmount_flushed_but_busy_succeeds() {
+        let (mut mount, dir) = fake_mount("").await;
+        let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        unmounted.expect("confirmed");
+    }
+
+    #[tokio::test]
+    async fn the_log_tail_keeps_the_last_lines() {
+        let log = std::env::temp_dir().join(format!("byeol-log-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&log, "one\ntwo\nthree\nfour\n").expect("write log");
+
+        let tail = log_tail(&log).await;
+        std::fs::remove_file(&log).expect("cleanup");
+
+        assert_eq!(tail, "two | three | four");
     }
 }

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: workspaces mount from Byeol, not S3.** `/run` reads
+  `workspace.byeol` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`
+  and runs `byeol mount --token-file` on a 0600 token file under `/var/lib/byeol`;
+  a payload with the old shape fails the hook. The image ships `byeol` and `fuse3`
+  instead of `mount-s3`, `fuse` and `fuse-libs`. `POST /workspace/credentials` is
+  replaced by `POST /workspace/token` (`{"token"}`), which only rewrites that file:
+  the live mount reads it before its token expires. `/suspend` makes the workspace durable
+  on the server, and `/terminate` does the same, then unmounts. Both answer 500 with
+  the reason when the client cannot confirm the changes reached the server; a retried
+  `/terminate` checks the same client again rather than answering 200. Once `/run` was
+  asked for a workspace, a namespaced exec is refused while the mount is down.
+
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.
 - `/exec` accepts bodies up to 16 MB. axum's 2 MB default rejected requests well

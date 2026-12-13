@@ -4,7 +4,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.96.0-orange?logo=rust)](https://www.rust-lang.org)
 [![Architecture](https://img.shields.io/badge/architecture-arm64-blue?logo=docker)](https://www.docker.com)
 
-A Rust **HTTP server** packaged specifically for [AWS Lambda MicroVMs](https://docs.aws.amazon.com/lambda/latest/dg/microvms-how-it-works.html). It executes arbitrary code inside a Firecracker-isolated MicroVM with `bash`, `python`, and `node`, timeout enforcement, output capture, and an S3-backed persistent workspace.
+A Rust **HTTP server** packaged specifically for [AWS Lambda MicroVMs](https://docs.aws.amazon.com/lambda/latest/dg/microvms-how-it-works.html). It executes arbitrary code inside a Firecracker-isolated MicroVM with `bash`, `python`, and `node`, timeout enforcement, output capture, and a persistent workspace on a [Byeol](https://github.com/beeblastco/byeol) disk.
 
 This repository targets **AWS Lambda MicroVMs only**. It is not an AWS Lambda function custom runtime, not a Lambda Runtime API/RIE project, and not a general-purpose multi-architecture container image. Local Docker builds exist only to reproduce and smoke-test the same arm64 container that Lambda MicroVMs build, snapshot, and run.
 
@@ -17,13 +17,13 @@ This repository targets **AWS Lambda MicroVMs only**. It is not an AWS Lambda fu
 A MicroVM boots from a snapshot of this image and runs `sandbox-server`, which listens on two ports:
 
 - **`:8080` — exec API.** `POST /exec` takes a JSON request describing code to run, spawns it in an isolated workspace, captures stdout/stderr/exit code, and returns a structured JSON response. The MicroVM proxy routes external `443` here.
-- **`:9000` — lifecycle hooks.** The endpoints AWS Lambda calls at MicroVM transitions (`/ready`, `/run`, `/resume`, `/suspend`, `/terminate`). `/run` mounts the workspace S3 prefix with [mountpoint-s3](https://github.com/awslabs/mountpoint-s3).
+- **`:9000` — lifecycle hooks.** The endpoints AWS Lambda calls at MicroVM transitions (`/ready`, `/run`, `/resume`, `/suspend`, `/terminate`). `/run` mounts the workspace's Byeol disk with `byeol mount`.
 
 **Supported runtimes:** `bash`, `python` (python3), `node` (Node.js)
 
 **Key features:**
 
-- Isolated per-run workspace under `/tmp/agent-workspace/<uuid>/` (ephemeral) or `/mnt/workspaces/<namespace>/` (persistent, S3-backed)
+- Isolated per-run workspace under `/tmp/agent-workspace/<uuid>/` (ephemeral) or `/mnt/workspaces/<namespace>/` (persistent, on Byeol)
 - Configurable execution timeout (default 30s, 600s cap)
 - stdout/stderr capture with truncation at 256 KB each, flagged by `truncated`
 - Custom environment variables and command-line arguments
@@ -85,7 +85,8 @@ docker build --platform linux/arm64 -t lambda-microvm-agent-sandbox .
 The Dockerfile is a multi-stage build:
 
 - **Builder stage:** `rust:1.96.0-bookworm` compiles the `sandbox-server` binary
-- **Runtime stage:** `public.ecr.aws/lambda/microvms:al2023-minimal` (the MicroVM managed base) with bash, git, jq, python3, Node.js 22, `uv`, ripgrep, and `mount-s3`
+- **Runtime stage:** `public.ecr.aws/lambda/microvms:al2023-minimal` (the MicroVM managed base) with bash, git, jq, python3, Node.js 22, `uv`, ripgrep, `byeol` and `fusermount3`
+- **Byeol stage:** downloads the `byeol` release asset for the build's arch and checks its pinned sha256 (`BYEOL_VERSION`, `BYEOL_SHA256_AARCH64`, `BYEOL_SHA256_X86_64`). To test a local build instead, put it in a directory as `byeol` and pass `--build-context byeol=<that directory>`. It must load on AL2023's glibc 2.34; the build fails if it does not.
 - **Browser stage** (opt-in, `--target browser`): the runtime stage plus headless Chromium
 
 The default target is the runtime stage, so CI and the MicroVM image build are unaffected by the browser stage.
@@ -153,7 +154,7 @@ curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' -d '{
 
 ## Run Locally (HTTP server)
 
-The image runs the same `sandbox-server` locally as it does inside a MicroVM, so a plain `docker run` reproduces the runtime. A stateless exec needs no fuse/privileges; the S3 workspace mount (`/run` hook) does, so test that against a real MicroVM.
+The image runs the same `sandbox-server` locally as it does inside a MicroVM, so a plain `docker run` reproduces the runtime. A stateless exec needs no fuse/privileges; the workspace mount (`/run` hook) needs `--device /dev/fuse --cap-add SYS_ADMIN` and a reachable `byeol serve`.
 
 ### Start the container
 
@@ -321,7 +322,7 @@ Then in the next call:
 { "ok": true, "stdout": "hello\n", ... }
 ```
 
-The namespace must match `fs-[a-f0-9]{40}`. In the MicroVM deployment path, the `/run` hook mounts the namespace-scoped S3 workspace with mountpoint-s3, so files persist in S3 across MicroVM suspend/resume and replacement.
+The namespace must match `fs-[a-f0-9]{40}`. In the MicroVM deployment path, the `/run` hook mounts the workspace's Byeol disk there, so files persist on the Byeol server across MicroVM suspend/resume and replacement. Once `/run` was asked for a workspace, a namespaced exec is refused while that mount is down, so nothing is written to the bare directory under it.
 
 `workspace_root` overrides where namespaced workspaces are rooted. The default is the `SANDBOX_WORKSPACE_MOUNT_PATH` environment variable (set by SST to `/mnt/workspaces`) or `/mnt/workspaces` if the variable is absent.
 
@@ -331,7 +332,18 @@ Every exec starts from a cleared environment with `HOME` set to its workspace, s
 
 #### Write durability
 
-After a persistent run finishes, the handler calls `sync(2)` to flush all dirty page-cache writes to the S3 mount before the MicroVM suspends or terminates. This makes files written by the script, including plain shell redirection like `echo data > out.txt`, durable across a later MicroVM.
+After a persistent run finishes, the handler calls `sync(2)`, which hands writes still in the page cache to the Byeol client; it ships them to the server within about a second. `/suspend` asks the client to make every change durable on the server before the snapshot (an `fsync` of the mount root, which the client answers only once the server has stored them), and `/terminate` does the same, then unmounts.
+
+Both hooks answer 200 only when the client confirmed the changes, and 500 with the reason in the body otherwise:
+
+- `/suspend` retries the flush for up to 8 s. A 500 means changes may still sit only in the client's queue.
+- `/terminate` retries the flush for up to 5 s, then sends the client SIGTERM and waits up to 4 s for it to exit. It answers 200 when the flush succeeded or the client exited cleanly. A client that exits with an error has logged `NOT SHIPPED` or a lost lease, and that line is in the 500 body. A client that is still running with unconfirmed changes is left mounted so it keeps shipping until the VM ends. A retried `/terminate` checks that same client again: it answers 200 once the client exited cleanly or, while the disk is still mounted, a new flush succeeds, and 500 otherwise, with the client's earlier failure when it already exited with an error.
+
+Both waits fit the 10 s `suspendTimeoutInSeconds` and `terminateTimeoutInSeconds`.
+
+#### Workspace hooks
+
+`/run` reads `{"workspace":{"namespace","root","byeol":{"server","tls","disk","token"}}}` (Lambda nests it under `runHookPayload`) writes the token to `/var/lib/byeol/<namespace>.token` (mode 0600, outside every workspace), then starts `byeol mount --server <server> [--tls] --token-file /var/lib/byeol/<namespace>.token --cache-dir /var/lib/byeol/<namespace>.cache <root>/<namespace>` with an environment of `PATH` only. Its log is `/var/lib/byeol/<namespace>.log`. The client reads the token file on every reconnect and again shortly before its token expires, so before that the harness posts `{"token":"<new token>"}` to `POST /workspace/token` on `:8080`. The server only replaces the token file (writes a new one beside it and renames it over), with no flush and no remount; the live mount moves to the new token on its own. The endpoint answers 409 when no workspace is mounted. The server never reads the token's claims or lifetime: the harness decides how long a token lasts and when to push the next one. A mount whose token expired, say after a long suspend, keeps retrying until a fresh token arrives.
 
 Each runtime script uses a unique hidden name in the workspace root. This prevents parallel MicroVM executions from overwriting or deleting each other's scripts while preserving `python`/`node` relative imports. The script is removed after its run.
 
@@ -411,7 +423,7 @@ curl -d '{
 | Code returns `ok: false` with no output | Script error or non-zero exit | Check `stderr` and `exit_code` in the response |
 | `uv` not found | `~/.local/bin` not on PATH | The Dockerfile moves `uv` to `/usr/local/bin/uv`; rebuild if missing |
 | `502` from the MicroVM proxy | App not listening on 8080 yet (snapshot still warming) | The harness retries within its warm-up budget; if it persists, check `/ready` + that the server binds `0.0.0.0:8080` |
-| `/run` returns 500 | `mount-s3` failed (bad creds, region, or bucket) | Check the MicroVM logs for the `mount-s3 failed` line; verify the scoped credentials and prefix in `runHookPayload` |
+| `/run` returns 500 | `byeol mount` failed (server unreachable, bad or expired token) | The 500 body carries the tail of `/var/lib/byeol/<namespace>.log`; check the MicroVM can reach the Byeol server and the token is for that disk |
 | MicroVM build `FAILED` | Dockerfile build or `/ready` hook failed | See the [troubleshooting page](https://docs.aws.amazon.com/lambda/latest/dg/microvms-troubleshooting.html); inspect `stateReason` via `get-microvm-image` |
 
 ---

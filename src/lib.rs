@@ -3,12 +3,12 @@
 //! Spawns bash/python/node subprocesses in isolated workspaces, captures output,
 //! enforces timeouts, and returns structured JSON responses. `run_exec` is driven
 //! by the long-lived MicroVM HTTP server in `main.rs` (`POST /exec`). The
-//! persistent-workspace S3 mount is set up by the `/run` lifecycle hook via the
+//! persistent-workspace Byeol mount is set up by the `/run` lifecycle hook via the
 //! [`mount`] module.
 //!
 //! Workspace modes:
 //!   - Persistent: `namespace` provided → uses `{workspace_root}/{namespace}`, never cleaned up.
-//!     Files persist across calls via the S3 mount the `/run` hook established.
+//!     Files persist across calls via the Byeol mount the `/run` hook established.
 //!   - Ephemeral: no `namespace` → fresh /tmp/agent-workspace/<uuid>, cleaned up after.
 
 pub mod burst;
@@ -47,10 +47,9 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 const DEFAULT_WORKSPACE_ROOT: &str = "/mnt/workspaces";
 
-// Tool caches on VM-local disk. HOME can be the S3 workspace mount (a namespaced
-// exec, or a caller pointing HOME there), which is slow and refuses the rename and
-// append npm and pip rely on. pip, uv, Playwright and Chromium follow XDG; npm
-// does not.
+// Tool caches on VM-local disk. HOME can be the workspace mount (a namespaced exec,
+// or a caller pointing HOME there), shared and shipped to the server, which a cache
+// has no reason to be. pip, uv, Playwright and Chromium follow XDG; npm does not.
 const CACHE_ENV: [(&str, &str); 2] = [
     ("XDG_CACHE_HOME", "/tmp/.cache"),
     ("npm_config_cache", "/tmp/.cache/npm"),
@@ -83,7 +82,7 @@ pub struct ExecRequest {
     pub code: String,
 
     /// Workspace namespace (`fs-[a-f0-9]{40}`). When set, uses a persistent workspace
-    /// at `{workspace_root}/{namespace}` backed by the MicroVM S3 mount. When omitted,
+    /// at `{workspace_root}/{namespace}` backed by the MicroVM Byeol mount. When omitted,
     /// an ephemeral /tmp workspace is used and cleaned up after the call.
     #[serde(default)]
     pub namespace: Option<String>,
@@ -149,8 +148,7 @@ fn validate_namespace(ns: &str) -> bool {
 }
 
 /// The interpreter for `runtime` and a unique script name to run it on. Bash
-/// scripts go through the interpreter too: mountpoint-s3 rejects chmod, so a script
-/// on the workspace mount can't be made executable.
+/// scripts go through the interpreter too, so a script needs no exec bit.
 fn runtime_program(runtime: &str) -> anyhow::Result<(&'static str, String)> {
     let (interpreter, extension) = match runtime {
         "bash" | "sh" => ("/bin/bash", "sh"),
@@ -308,8 +306,8 @@ async fn execute_request(
         bash_command.push_str(&quoted);
     }
 
-    // A namespaced workspace is the S3 mount, which refuses the rename and append
-    // temp-file users like Chromium rely on. An ephemeral one is already local.
+    // A namespaced workspace is the shared mount, no place for temp files like Chromium's.
+    // An ephemeral one is already local.
     let namespaced = req.namespace.is_some();
     let tmpdir = if namespaced {
         Path::new("/tmp")
@@ -346,18 +344,9 @@ async fn execute_request(
     // Best-effort: the sync below flushes the unlink too.
     let _ = fs::remove_file(&script_path).await;
 
-    // Flush the bash tool's workspace writes (and the script removal above) to the
-    // S3 mount before the MicroVM suspends or terminates. Without this, files
-    // written via shell redirection can live only in the page cache and be lost on
-    // a replacement MicroVM. Ephemeral workspaces are deleted right after the run,
-    // so skip them.
-    //
-    // STOPGAP: this is a coarse per-run flush that only prevents silent data loss
-    // on replacement MicroVMs — it does not address cross-provider durability, hop-2
-    // S3 visibility lag, or multi-agent write conflicts. The intended final fix is
-    // a unified shared-data layer (Archil-style elastic POSIX FS, mountable across
-    // sandboxes) that owns durability + conflict resolution in one place. Tracked
-    // in filthy-panty #64; remove this flush once that layer lands.
+    // Hand the run's writes still in the kernel's page cache (a file a background process
+    // keeps open) to the Byeol client, which ships them within about a second, so the next
+    // reader on another mount or the file API sees them. Ephemeral workspaces are deleted.
     if namespaced {
         // SAFETY: sync() takes no arguments and has no failure mode; it flushes
         // all filesystem buffers.
