@@ -150,6 +150,23 @@ curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' -d '{
 - Optional `env` sets the server's environment and `timeout_ms` (default 60000, max 600000) bounds the wait for one answer.
 - Every answer carries the VM's burst totals as JSON in the `x-sandbox-burst` header, the same numbers `/exec` returns in `burst`, so MCP-only use is billed.
 
+### Supervised services
+
+`POST /services` sets the services the server keeps running. The harness sends the sandbox's whole list on every acquire:
+
+```bash
+curl -s -X POST localhost:8080/services -H 'content-type: application/json' -d '{
+  "dir": "/tmp/broods-services",
+  "work_dir": "/tmp",
+  "env": { "PORT": "8000" },
+  "services": [{ "name": "web", "command": "python3 -m http.server $PORT", "cwd": "." }]
+}'
+```
+
+- A new service starts at once; one whose `command`, `cwd` or `env` changed starts again; one no longer listed is stopped with everything it started. At most 10, names in lowercase letters, digits and dashes.
+- A service that exits restarts after 1 s, then twice as long each time up to 30 s, back to 1 s after a run of 10 s or more. The supervisor lives in the server, so services keep running across suspend and resume.
+- The answer is `{"services":[{"name","state","restarts"}]}`, `state` being `running` or `backoff`. The same state is in `<dir>/<name>.sup` (server pid and boot id), `.state`, `.restarts`, and the output in `.log` (cut to its last 512 KiB past 1 MiB), which the harness reads with an exec.
+
 ---
 
 ## Run Locally (HTTP server)

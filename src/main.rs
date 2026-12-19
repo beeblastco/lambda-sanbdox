@@ -6,6 +6,7 @@
 //!     takes the sandbox request JSON and returns a structured exec response.
 //!     `POST /mcp` relays one JSON-RPC message to a stdio MCP server it keeps running.
 //!     `POST /workspace/token` rewrites the token file the workspace mount reads.
+//!     `POST /services` sets the services the server keeps running.
 //!   - **:9000** — the lifecycle hooks Lambda calls (`/run` mounts the workspace's
 //!     Byeol disk; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
 //!     image-create time; both ports must be `EXPOSE`d in the Dockerfile.
@@ -24,7 +25,9 @@ use lambda_microvm_agent_sandbox::{
     burst,
     mcp::{McpHost, McpRequest},
     mount::{self, Mount, TokenPush, Workspace, TOKEN_PATH},
-    run_exec, ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
+    run_exec,
+    services::{ServiceHost, ServicesRequest},
+    ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -42,6 +45,8 @@ struct AppState {
     workspace: Arc<Mutex<WorkspaceMount>>,
     // Stdio MCP servers started by `/mcp`, alive for as long as the VM.
     mcp: Arc<McpHost>,
+    // Supervised services from `/services`, alive for as long as the VM.
+    services: Arc<ServiceHost>,
 }
 
 /// The workspace `/run` asked for and the mount serving it. `wanted` without `mounted` means the
@@ -59,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
         exec_lock: Arc::new(Mutex::new(())),
         workspace: Arc::new(Mutex::new(WorkspaceMount::default())),
         mcp: Arc::new(McpHost::default()),
+        services: Arc::new(ServiceHost::default()),
     };
     burst::spawn_sampler();
 
@@ -67,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(health))
         .route("/exec", post(exec_handler))
         .route("/mcp", post(mcp_handler))
+        .route("/services", post(services_handler))
         .route(TOKEN_PATH, post(put_token_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state.clone());
@@ -148,6 +155,24 @@ async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
     match reply {
         Some(reply) => (StatusCode::OK, burst, Json(reply)).into_response(),
         None => (StatusCode::ACCEPTED, burst).into_response(),
+    }
+}
+
+/// `POST /services` — supervise exactly the listed services; answers their state.
+async fn services_handler(State(state): State<AppState>, body: String) -> Response {
+    let request = match serde_json::from_str::<ServicesRequest>(&body) {
+        Ok(request) => request,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid request json: {e}"),
+            )
+                .into_response()
+        }
+    };
+    match state.services.declare(request).await {
+        Ok(status) => Json(json!({ "services": status })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
 }
 

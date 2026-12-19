@@ -14,6 +14,7 @@
 pub mod burst;
 pub mod mcp;
 pub mod mount;
+pub mod services;
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
