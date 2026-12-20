@@ -89,9 +89,16 @@ impl ServiceHost {
         let dir = PathBuf::from(&request.dir);
         validate(&request, &dir)?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        let mut env: Vec<(String, String)> = request.env.into_iter().collect();
-        env.sort();
         let work_dir = PathBuf::from(&request.work_dir);
+        let mut env = request.env;
+        env.entry("HOME".to_string())
+            .or_insert_with(|| request.work_dir.clone());
+        for (key, value) in crate::CACHE_ENV {
+            env.entry(key.to_string())
+                .or_insert_with(|| value.to_string());
+        }
+        let mut env: Vec<(String, String)> = env.into_iter().collect();
+        env.sort();
         let boot = std::fs::read_to_string(BOOT_ID_FILE).unwrap_or_default();
         let mut running = self.running.lock().await;
 
