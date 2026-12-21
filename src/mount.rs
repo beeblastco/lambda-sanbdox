@@ -25,6 +25,8 @@ use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
+use crate::validate_namespace;
+
 /// Path the harness posts a fresh mount token to.
 pub const TOKEN_PATH: &str = "/workspace/token";
 
@@ -98,14 +100,14 @@ pub fn mount_point(root: &str, namespace: &str) -> String {
     format!("{}/{}", root.trim_end_matches('/'), namespace)
 }
 
-/// Parse the `/run` body. `None` is a stateless run (no workspace); an error is
-/// turned into a non-200 by the hook so the platform fails the run loudly rather
+/// Parse the `/run` body. `None` is a stateless run (no workspace); an error, also for a
+/// namespace `/exec` would refuse, is turned into a non-200 by the hook so the platform fails the run loudly rather
 /// than silently dropping the agent into an unmounted local directory.
 pub fn parse_payload(body: &str) -> anyhow::Result<Option<Workspace>> {
     let payload: RunHookPayload =
         serde_json::from_str(body).context("invalid /run hook payload json")?;
     if payload.workspace.is_some() {
-        return Ok(payload.workspace);
+        return checked(payload.workspace);
     }
     let Some(nested) = payload.run_hook_payload else {
         return Ok(None);
@@ -117,7 +119,19 @@ pub fn parse_payload(body: &str) -> anyhow::Result<Option<Workspace>> {
         other => serde_json::from_value(other).context("invalid nested runHookPayload")?,
     };
 
-    Ok(inner.workspace)
+    checked(inner.workspace)
+}
+
+/// Refuse a workspace whose namespace is not `fs-` and 40 hex digits: it becomes part of paths.
+fn checked(workspace: Option<Workspace>) -> anyhow::Result<Option<Workspace>> {
+    if workspace
+        .as_ref()
+        .is_some_and(|ws| !validate_namespace(&ws.namespace))
+    {
+        return Err(anyhow!("invalid namespace: must match fs-[a-f0-9]{{40}}"));
+    }
+
+    Ok(workspace)
 }
 
 /// Start `byeol mount` for `ws` and return once the disk is mounted. The process runs in its
@@ -544,8 +558,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_payload_with_a_bad_namespace_is_refused() {
+        for namespace in [
+            "",
+            "fs-abc",
+            "../../etc",
+            "fs-0123456789abcdef0123456789abcdef0123456/",
+        ] {
+            let workspace = serde_json::json!({ "workspace": {
+                "namespace": namespace, "root": "/w",
+                "byeol": { "server": "h:1", "disk": "d", "token": "t" },
+            } });
+            let nested = serde_json::json!({ "runHookPayload": workspace.to_string() });
+            for body in [workspace.to_string(), nested.to_string()] {
+                let refused = parse_payload(&body).err().expect("refused");
+                assert!(format!("{refused:#}").contains("invalid namespace"));
+            }
+        }
+    }
+
+    #[test]
     fn tls_defaults_to_off() {
-        let body = r#"{"workspace":{"namespace":"fs-abc","root":"/w","byeol":{"server":"10.0.0.1:7000","disk":"fs-abc","token":"t"}}}"#;
+        let body = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/w","byeol":{"server":"10.0.0.1:7000","disk":"fs-abc","token":"t"}}}"#;
         let ws = parse_payload(body).expect("parse").expect("workspace");
 
         assert!(!ws.byeol.tls);
@@ -554,7 +588,7 @@ mod tests {
     // The old mount-s3 shape must fail the hook, not mount nothing and answer 200.
     #[test]
     fn a_payload_without_byeol_fails_loudly() {
-        let body = r#"{"workspace":{"namespace":"fs-abc","root":"/w","mount":{"bucket":"b","prefix":"fs-abc/"}}}"#;
+        let body = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/w","mount":{"bucket":"b","prefix":"fs-abc/"}}}"#;
 
         assert!(parse_payload(body).is_err());
     }
@@ -570,7 +604,7 @@ mod tests {
     // workspace mount into a silent no-op that still answered 200.
     #[test]
     fn parses_the_payload_lambda_nests_as_a_string() {
-        let inner = r#"{"workspace":{"namespace":"fs-abc","root":"/mnt/workspaces","byeol":{"server":"h:1","disk":"fs-abc","token":"t"}}}"#;
+        let inner = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/mnt/workspaces","byeol":{"server":"h:1","disk":"fs-abc","token":"t"}}}"#;
         let body =
             serde_json::json!({ "microvmId": "microvm-1", "runHookPayload": inner }).to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
@@ -578,7 +612,7 @@ mod tests {
         assert_eq!(ws.byeol.server, "h:1");
         assert_eq!(
             mount_point(&ws.root, &ws.namespace),
-            "/mnt/workspaces/fs-abc"
+            format!("/mnt/workspaces/{NS}")
         );
     }
 
@@ -588,7 +622,7 @@ mod tests {
             "microvmId": "microvm-1",
             "runHookPayload": {
                 "workspace": {
-                    "namespace": "fs-abc",
+                    "namespace": NS,
                     "root": "/mnt/workspaces",
                     "byeol": { "server": "h:1", "disk": "fs-abc", "token": "t" }
                 }

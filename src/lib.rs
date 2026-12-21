@@ -140,7 +140,7 @@ fn default_timeout_ms() -> u64 {
     30_000
 }
 
-fn validate_namespace(ns: &str) -> bool {
+pub(crate) fn validate_namespace(ns: &str) -> bool {
     if !ns.starts_with("fs-") {
         return false;
     }
