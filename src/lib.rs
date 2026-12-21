@@ -130,6 +130,11 @@ pub struct ExecResponse {
     /// the harness can bill burst. See [`burst`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<burst::BurstTotals>,
+
+    /// Why the workspace had to be mounted again before this run: its client had died. What an
+    /// earlier run wrote and never synced may be lost. Filled in by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remounted: Option<String>,
 }
 
 fn default_runtime() -> String {
@@ -204,6 +209,7 @@ fn error_response(
         truncated: false,
         cpu_usec: None,
         burst: None,
+        remounted: None,
     }
 }
 
@@ -378,6 +384,7 @@ async fn execute_request(
             truncated: stdout_cut || stderr_cut,
             cpu_usec: None,
             burst: None,
+            remounted: None,
         });
     };
 
@@ -393,6 +400,7 @@ async fn execute_request(
         truncated: stdout_cut || stderr_cut,
         cpu_usec: Some(run.cpu_usec),
         burst: None,
+        remounted: None,
     })
 }
 

@@ -13,6 +13,7 @@
 //! `POST /workspace/token` only replaces the file, so a fresh token reaches the live mount with
 //! no flush and no remount.
 
+use std::future::Future;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -92,6 +93,71 @@ pub struct Mount {
     log: PathBuf,
     /// SIGTERM was sent: a client shipping after it unmounted is not signalled again.
     signalled: bool,
+}
+
+/// The workspace `/run` asked for and the mount serving it. `wanted` without `mounted` means the
+/// mount failed or died: namespaced execs are refused until it is up again. Byeol survives the
+/// suspend snapshot and reconnects on its own, so `/resume` has nothing to do.
+#[derive(Default)]
+pub struct WorkspaceMount {
+    /// With the latest token the harness sent, for a mount that has to start again.
+    pub wanted: Option<Workspace>,
+    pub mounted: Option<Mount>,
+    /// `/terminate` came: a mount that is gone stays gone.
+    pub ended: bool,
+}
+
+impl WorkspaceMount {
+    /// Before a namespaced exec: makes sure the client still runs, and mounts the workspace again
+    /// when it died. Ok says why it had to, None when the mount was up or no workspace is wanted;
+    /// an error means there is no mount to run on.
+    pub async fn ready(&mut self) -> anyhow::Result<Option<String>> {
+        self.ready_with(|workspace| async move { mount(&workspace).await })
+            .await
+    }
+
+    /// Take a fresh token: for the live mount's token file, and for a mount started later. False
+    /// when the VM has no workspace.
+    pub fn renew(&mut self, token: &str) -> anyhow::Result<bool> {
+        let Some(wanted) = &mut self.wanted else {
+            return Ok(false);
+        };
+        wanted.byeol.token = token.to_string();
+        if let Some(mounted) = &self.mounted {
+            write_token(&mounted.token_file, token)?;
+        }
+
+        Ok(true)
+    }
+
+    async fn ready_with<F: Future<Output = anyhow::Result<Mount>>>(
+        &mut self,
+        start: impl FnOnce(Workspace) -> F,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(wanted) = self.wanted.clone() else {
+            return Ok(None);
+        };
+        let died = match self.mounted.as_mut() {
+            None => "the workspace is not mounted".to_string(),
+            Some(mounted) => match mounted.child.try_wait()? {
+                None => return Ok(None),
+                Some(status) => format!(
+                    "byeol mount of {} ended ({status}): {}",
+                    mounted.point,
+                    log_tail(&mounted.log).await
+                ),
+            },
+        };
+        if self.ended {
+            return Err(anyhow!("{died}; the VM is terminating"));
+        }
+        self.mounted = None;
+        eprintln!("byeol: {died}; mounting again");
+        let mounted = start(wanted).await.with_context(|| died.clone())?;
+        self.mounted = Some(mounted);
+
+        Ok(Some(died))
+    }
 }
 
 /// Local mount point for a workspace: `{root}/{namespace}` with `root`'s trailing
@@ -814,6 +880,54 @@ mod tests {
         assert!(while_running, "the token went while the client still ran");
         retried.expect("shipped and exited");
         assert!(!after, "the token outlived the client");
+    }
+
+    // A client that dies, say of the OOM killer, leaves a bare directory: the next namespaced exec
+    // must run on a new mount, with the latest token, or not at all.
+    #[tokio::test]
+    async fn a_dead_mount_is_started_again_or_refused() {
+        let (mount, dir) = fake_mount("").await;
+        let pid = mount.child.id().expect("pid") as libc::pid_t;
+        let mut state = WorkspaceMount {
+            wanted: Some(workspace(false)),
+            mounted: Some(mount),
+            ended: false,
+        };
+        let none = |_| async { Err(anyhow!("no server")) };
+        assert!(state.ready_with(none).await.expect("alive").is_none());
+        assert!(state.renew("v1.fresh.mac").expect("renew"));
+
+        // SAFETY: kill only signals the stand-in this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        state
+            .mounted
+            .as_mut()
+            .expect("mount")
+            .child
+            .wait()
+            .await
+            .expect("dead");
+        let refused = state.ready_with(none).await.expect_err("nothing to run on");
+        assert!(format!("{refused:#}").contains("signal: 9"), "{refused:#}");
+        assert!(format!("{refused:#}").contains("no server"));
+
+        let (again, other) = fake_mount("").await;
+        let mounted = state
+            .ready_with(|ws| async move {
+                assert_eq!(ws.byeol.token, "v1.fresh.mac");
+                Ok(again)
+            })
+            .await
+            .expect("mounted again");
+        assert!(mounted.expect("why").contains("not mounted"));
+        assert!(state.ready_with(none).await.expect("alive").is_none());
+
+        state.mounted = None;
+        state.ended = true;
+        assert!(state.ready_with(none).await.is_err());
+        for dir in [dir, other] {
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
     }
 
     // Flushed before SIGTERM, so a client kept busy by an open file does not mean loss.

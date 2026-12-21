@@ -24,7 +24,7 @@ use axum::{
 use lambda_microvm_agent_sandbox::{
     burst,
     mcp::{McpHost, McpRequest},
-    mount::{self, Mount, TokenPush, Workspace, TOKEN_PATH},
+    mount::{self, TokenPush, Workspace, WorkspaceMount, TOKEN_PATH},
     run_exec,
     services::{ServiceHost, ServicesRequest},
     ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
@@ -47,15 +47,6 @@ struct AppState {
     mcp: Arc<McpHost>,
     // Supervised services from `/services`, alive for as long as the VM.
     services: Arc<ServiceHost>,
-}
-
-/// The workspace `/run` asked for and the mount serving it. `wanted` without `mounted` means the
-/// mount failed: namespaced execs are refused. Byeol survives the suspend snapshot and
-/// reconnects on its own, so `/resume` has nothing to do.
-#[derive(Default)]
-struct WorkspaceMount {
-    wanted: Option<Workspace>,
-    mounted: Option<Mount>,
 }
 
 #[tokio::main]
@@ -113,22 +104,39 @@ async fn health() -> &'static str {
 
 /// `POST /exec` — parse the request, run it under the exec lock, return the result.
 /// Bad JSON yields a 200 + `ok:false` body so the harness gets a structured error
-/// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount is down is
-/// refused: its writes would land on the bare directory under the mount point and be lost.
-async fn exec_handler(State(state): State<AppState>, body: String) -> Json<ExecResponse> {
+/// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount died gets it
+/// mounted again first, and says so in `remounted`; when that fails it is refused with 409 and
+/// `"error": "workspace_unmounted"`, with nothing run: its writes would land on the bare
+/// directory under the mount point and be lost.
+async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
     let req: ExecRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
-        Err(e) => return Json(invalid_request(format!("invalid request json: {e}"))),
+        Err(e) => {
+            return Json(invalid_request(format!("invalid request json: {e}"))).into_response()
+        }
     };
     let _guard = state.exec_lock.lock().await;
-    let workspace = state.workspace.lock().await;
-    if req.namespace.is_some() && workspace.wanted.is_some() && workspace.mounted.is_none() {
-        return Json(invalid_request("the workspace is not mounted".to_string()));
-    }
-    drop(workspace);
+    let remounted = match req.namespace.is_some() {
+        true => state.workspace.lock().await.ready().await,
+        false => Ok(None),
+    };
+    let remounted = match remounted {
+        Ok(remounted) => remounted,
+        Err(e) => return unmounted(e),
+    };
     let mut response = run_exec(req).await;
     response.burst = Some(burst::totals());
-    Json(response)
+    response.remounted = remounted;
+
+    Json(response).into_response()
+}
+
+/// The answer to an exec that has no workspace to run on.
+fn unmounted(error: anyhow::Error) -> Response {
+    let mut body = json!(invalid_request(format!("{error:#}")));
+    body["error"] = json!("workspace_unmounted");
+
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 /// `POST /mcp` — relay one JSON-RPC message to the named stdio MCP server. Host
@@ -197,6 +205,7 @@ fn invalid_request(stderr: String) -> ExecResponse {
         truncated: false,
         cpu_usec: None,
         burst: Some(burst::totals()),
+        remounted: None,
     }
 }
 
@@ -232,17 +241,15 @@ fn hook_failed(hook: &str, error: anyhow::Error) -> (StatusCode, String) {
 }
 
 /// `POST /workspace/token` — the harness sends a fresh token before the mount's own expires.
-/// Only the token file changes: the mount reads it again before its token runs out.
+/// Only the token file changes: the mount reads it again before its token runs out. A mount that
+/// died starts with it at the next exec.
 async fn put_token_handler(
     State(state): State<AppState>,
     Json(push): Json<TokenPush>,
 ) -> (StatusCode, String) {
-    let current = state.workspace.lock().await;
-    let Some(mounted) = &current.mounted else {
-        return (StatusCode::CONFLICT, "no workspace is mounted".to_string());
-    };
-    match mount::write_token(&mounted.token_file, &push.token) {
-        Ok(()) => (StatusCode::OK, String::new()),
+    match state.workspace.lock().await.renew(&push.token) {
+        Ok(true) => (StatusCode::OK, String::new()),
+        Ok(false) => (StatusCode::CONFLICT, "no workspace is mounted".to_string()),
         Err(e) => hook_failed(TOKEN_PATH, e),
     }
 }
@@ -287,6 +294,7 @@ async fn suspend_hook(State(state): State<AppState>) -> (StatusCode, String) {
 /// until it does, so a retried `/terminate` checks the same client again instead of answering 200.
 async fn terminate_hook(State(state): State<AppState>) -> (StatusCode, String) {
     let mut current = state.workspace.lock().await;
+    current.ended = true;
     if let Some(mounted) = current.mounted.as_mut() {
         if let Err(e) = mount::unmount(mounted).await {
             return hook_failed("/terminate", e);
