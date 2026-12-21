@@ -371,6 +371,7 @@ Each runtime script uses a unique hidden name in the workspace root. This preven
 ## Security Notes
 
 - **Workspace isolation:** Ephemeral runs get a fresh UUID-named directory under `/tmp/agent-workspace/`. It is deleted after execution. Persistent runs use a stable namespace path and are never cleaned up by the handler.
+- **The exec port is the trust boundary:** whoever reaches `:8080` can already run any command as root in the VM, so `POST /workspace/token` and `POST /services` have no check of their own and add no power: a command could write the same file or start the same process. Keep the port behind the MicroVM proxy and its auth token, as Lambda does, and do not publish it. The worst a caller does with the token route is break the VM's own mount; a token still only opens the disk it was signed for.
 - **Credential isolation:** The child process environment is cleared (`env_clear()`) before setting explicit variables. MicroVM execution-role credentials are **not** leaked into sandbox code.
 - **Input limits:** Code is capped at 10 MB, environment variables at 256 KB total, and arguments at 64 items / 64 KB total.
 - **Timeout enforcement:** Each run gets its own process group. On timeout the server SIGKILLs the whole group, so processes the script started die with it. A process that called `setsid` has left the group and survives. Maximum configurable timeout is **600 seconds** (10 minutes).
