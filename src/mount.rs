@@ -263,7 +263,10 @@ pub fn mount_command(ws: &Workspace, point: &str, token_file: &Path, state_dir: 
     if ws.byeol.tls {
         cmd.arg("--tls");
     }
-    cmd.arg("--token-file")
+    // The disk is shared: with the kernel's writeback cache an append would land at the offset
+    // this mount knew, over what another one appended meanwhile.
+    cmd.arg("--no-writeback-cache")
+        .arg("--token-file")
         .arg(token_file)
         .arg("--cache-dir")
         .arg(state_dir.join(format!("{}.cache", ws.namespace)))
@@ -522,6 +525,7 @@ mod tests {
                 "mount",
                 "--server",
                 "byeol.example.com:7000",
+                "--no-writeback-cache",
                 "--token-file",
                 &format!("/var/lib/byeol/{NS}.token"),
                 "--cache-dir",
@@ -530,7 +534,7 @@ mod tests {
             ]
         );
         assert_eq!(args(&tls)[3], "--tls");
-        assert_eq!(args(&tls).len(), 9);
+        assert_eq!(args(&tls).len(), 10);
     }
 
     // The real client refuses BYEOL_TOKEN next to --token-file, and nothing inherited from the
