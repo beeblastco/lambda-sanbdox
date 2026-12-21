@@ -255,7 +255,8 @@ async fn flush_with(point: &str, wait: Duration, sync: SyncFn) -> anyhow::Result
     }
 }
 
-/// `stop_with`, then the token file goes, whatever came of it: no copy outlives the mount.
+/// `stop_with`, then the token file goes once the client has exited: no copy outlives the mount,
+/// and a client that is still shipping can read it again when it has to reconnect.
 async fn unmount_with(
     mount: &mut Mount,
     flush_wait: Duration,
@@ -263,6 +264,9 @@ async fn unmount_with(
     sync: SyncFn,
 ) -> anyhow::Result<()> {
     let stopped = stop_with(mount, flush_wait, exit_wait, sync).await;
+    if mount.child.try_wait()?.is_none() {
+        return stopped;
+    }
     for path in [
         mount.token_file.clone(),
         mount.token_file.with_extension("token.new"),
@@ -758,6 +762,24 @@ mod tests {
         assert!(elapsed < Duration::from_secs(3));
         assert!(format!("{error:#}").contains("still running"));
         assert!(format!("{error:#}").contains("did not confirm"));
+    }
+
+    // The client reads the file again on every reconnect: without it the retries it still makes
+    // could not say who they are, and what it holds would be lost.
+    #[tokio::test]
+    async fn the_token_file_stays_until_the_client_has_exited() {
+        let (mut mount, dir) = fake_mount("sleep 1; exit 0").await;
+        write_token(&mount.token_file, "v1.claims.signature").expect("token");
+        let first = unmount_with(&mut mount, SHORT, SHORT, sync_hangs).await;
+        let while_running = mount.token_file.exists();
+        let retried = unmount_with(&mut mount, SHORT, Duration::from_secs(3), sync_hangs).await;
+        let after = mount.token_file.exists();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert!(first.is_err());
+        assert!(while_running, "the token went while the client still ran");
+        retried.expect("shipped and exited");
+        assert!(!after, "the token outlived the client");
     }
 
     // Flushed before SIGTERM, so a client kept busy by an open file does not mean loss.
