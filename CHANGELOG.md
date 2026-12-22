@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the live mount reads it before its token expires. `/suspend` makes the workspace durable
   on the server, and `/terminate` does the same, then unmounts. Both answer 500 with
   the reason when the client cannot confirm the changes reached the server; a retried
-  `/terminate` checks the same client again rather than answering 200. Once `/run` was
+  `/terminate` checks the same client again rather than answering 200. `/terminate` stops
+  services, a running exec and every other user of the workspace first, and answers 200
+  only when the client exited cleanly. Once `/run` was
   asked for a workspace, a namespaced exec whose mount died mounts it again first and
   says so in `remounted`, or answers 409 with `"error": "workspace_unmounted"` and runs
   nothing. The token file goes only once the client has exited, and `/run` refuses a

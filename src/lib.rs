@@ -19,6 +19,7 @@ pub mod services;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::LazyLock;
@@ -218,6 +219,12 @@ fn error_response(
 /// mapped into an `ok: false` ExecResponse (this never returns an Err) so the HTTP
 /// layer always has a structured body to send back from the MicroVM HTTP endpoint.
 pub async fn run_exec(req: ExecRequest) -> ExecResponse {
+    run_exec_until(req, std::future::pending()).await
+}
+
+/// `run_exec`, whose code is killed with its process group once `stop` is done. The answer then
+/// says so in `stderr`.
+pub async fn run_exec_until(req: ExecRequest, stop: impl Future<Output = ()>) -> ExecResponse {
     let started = Instant::now();
 
     let (workspace, ephemeral) = match resolve_workspace(&req) {
@@ -234,7 +241,7 @@ pub async fn run_exec(req: ExecRequest) -> ExecResponse {
         );
     }
 
-    let result = match execute_request(&req, &workspace, started).await {
+    let result = match execute_request(&req, &workspace, started, stop).await {
         Ok(resp) => resp,
         Err(e) => error_response(
             &req.runtime,
@@ -260,6 +267,7 @@ async fn execute_request(
     req: &ExecRequest,
     workspace: &PathBuf,
     started: Instant,
+    stop: impl Future<Output = ()>,
 ) -> anyhow::Result<ExecResponse> {
     if req.code.len() > MAX_CODE_BYTES {
         return Err(anyhow!(
@@ -345,7 +353,7 @@ async fn execute_request(
         command.env(key, value);
     }
 
-    let run = run_child(command, req.timeout_ms).await;
+    let run = run_child(command, req.timeout_ms, stop).await;
 
     // Remove this run's unique script so it never lingers in a persistent workspace.
     // Best-effort: the sync below flushes the unlink too.
@@ -369,14 +377,17 @@ async fn execute_request(
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
-        stderr.push_str(&format!("execution timed out after {} ms", req.timeout_ms));
+        stderr.push_str(&match run.stopped {
+            true => "execution stopped: the VM is terminating".to_string(),
+            false => format!("execution timed out after {} ms", req.timeout_ms),
+        });
         // The killed child is reaped asynchronously, so RUSAGE_CHILDREN may not yet
         // reflect it. Omit the sample rather than report a misleading partial number.
         return Ok(ExecResponse {
             ok: false,
             runtime: req.runtime.clone(),
             exit_code: None,
-            timed_out: true,
+            timed_out: !run.stopped,
             duration_ms: started.elapsed().as_millis(),
             stdout,
             stderr,
@@ -404,17 +415,22 @@ async fn execute_request(
     })
 }
 
-/// What one child run produced. `status` is `None` when the run timed out.
+/// What one child run produced. `status` is `None` when the run timed out or was `stopped`.
 struct ChildRun {
     status: Option<ExitStatus>,
+    stopped: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     cpu_usec: u64,
 }
 
-/// Spawn `command`, wait up to `timeout_ms` for it, and collect its capped output.
-/// A timeout kills the child's whole process group.
-async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<ChildRun> {
+/// Spawn `command`, wait up to `timeout_ms` or until `stop` for it, and collect its capped
+/// output. A timeout and a stop kill the child's whole process group.
+async fn run_child(
+    mut command: Command,
+    timeout_ms: u64,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<ChildRun> {
     let cpu_before = children_cpu_usec();
     let mut child = command.spawn().context("failed to run child process")?;
     let stdout = CappedReader::spawn(
@@ -425,14 +441,17 @@ async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<Chil
         child.stderr.take().context("stderr not piped")?,
         MAX_STDERR_SIZE,
     );
-    let waited = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    let (waited, stopped) = tokio::select! {
+        waited = timeout(Duration::from_millis(timeout_ms), child.wait()) => (waited.ok(), false),
+        _ = stop => (None, true),
+    };
     // Read right after the child is reaped, before the caller removes the script.
     let cpu_usec = children_cpu_usec().saturating_sub(cpu_before);
     let status = match waited {
-        Ok(status) => Some(status.context("failed to wait for child process")?),
+        Some(status) => Some(status.context("failed to wait for child process")?),
         // No wait after the kill: a child stuck in I/O on a hung FUSE mount ignores
         // SIGKILL. kill_on_drop hands it to tokio's background reaper instead.
-        Err(_) => {
+        None => {
             kill_process_group(&child);
             None
         }
@@ -441,6 +460,7 @@ async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<Chil
 
     Ok(ChildRun {
         status,
+        stopped,
         stdout,
         stderr,
         cpu_usec,
@@ -601,6 +621,23 @@ mod exec_tests {
             "took {}ms",
             response.duration_ms
         );
+    }
+
+    /// A terminating VM stops the exec that runs: its group is killed and the answer says why.
+    #[tokio::test]
+    async fn a_stopped_exec_kills_its_group_and_says_so() {
+        let stop = tokio::time::sleep(std::time::Duration::from_millis(500));
+        let response =
+            super::run_exec_until(bash("sleep 30 & echo $!; sleep 30", 20_000), stop).await;
+        let pid: libc::pid_t = response.stdout.trim().parse().expect("pid");
+
+        assert!(!response.ok && !response.timed_out);
+        assert!(
+            response.stderr.contains("terminating"),
+            "{}",
+            response.stderr
+        );
+        assert!(super::wait_gone(pid).await);
     }
 
     #[tokio::test]

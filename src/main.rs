@@ -12,6 +12,7 @@
 //!     image-create time; both ports must be `EXPOSE`d in the Dockerfile.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -24,17 +25,23 @@ use axum::{
 use lambda_microvm_agent_sandbox::{
     burst,
     mcp::{McpHost, McpRequest},
-    mount::{self, TokenPush, Workspace, WorkspaceMount, TOKEN_PATH},
-    run_exec,
+    mount::{self, TokenPush, Workspace, WorkspaceMount, QUIET_WAIT, TOKEN_PATH},
+    run_exec_until,
     services::{ServiceHost, ServicesRequest},
     ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
+use tokio::time::{sleep, timeout_at, Instant};
 
 const EXEC_PORT: u16 = 8080;
 const HOOKS_PORT: u16 = 9000;
+/// How long an exec that runs when `/terminate` comes may still take, within `QUIET_WAIT`.
+const EXEC_GRACE: Duration = Duration::from_millis(1000);
+/// What `/terminate` keeps of `QUIET_WAIT` for processes that are neither service nor exec.
+const USERS_WAIT: Duration = Duration::from_millis(600);
+const TERMINATING: &str = "the VM is terminating";
 const HOOK_BASE: &str = "/aws/lambda-microvms/runtime/v1";
 
 #[derive(Clone)]
@@ -43,6 +50,8 @@ struct AppState {
     // children would corrupt each other's accounting. One exec at a time keeps it exact.
     exec_lock: Arc<Mutex<()>>,
     workspace: Arc<Mutex<WorkspaceMount>>,
+    // True once `/terminate` came: nothing starts any more and a running exec is stopped.
+    ending: watch::Sender<bool>,
     // Stdio MCP servers started by `/mcp`, alive for as long as the VM.
     mcp: Arc<McpHost>,
     // Supervised services from `/services`, alive for as long as the VM.
@@ -54,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         exec_lock: Arc::new(Mutex::new(())),
         workspace: Arc::new(Mutex::new(WorkspaceMount::default())),
+        ending: watch::Sender::new(false),
         mcp: Arc::new(McpHost::default()),
         services: Arc::new(ServiceHost::default()),
     };
@@ -107,7 +117,8 @@ async fn health() -> &'static str {
 /// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount died gets it
 /// mounted again first, and says so in `remounted`; when that fails it is refused with 409 and
 /// `"error": "workspace_unmounted"`, with nothing run: its writes would land on the bare
-/// directory under the mount point and be lost.
+/// directory under the mount point and be lost. A VM that is terminating refuses every exec the
+/// same way, and stops one that runs after `EXEC_GRACE`.
 async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
     let req: ExecRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
@@ -116,6 +127,10 @@ async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
         }
     };
     let _guard = state.exec_lock.lock().await;
+    let mut ending = state.ending.subscribe();
+    if *ending.borrow_and_update() {
+        return unmounted(anyhow::anyhow!(TERMINATING));
+    }
     let remounted = match req.namespace.is_some() {
         true => state.workspace.lock().await.ready().await,
         false => Ok(None),
@@ -124,7 +139,11 @@ async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
         Ok(remounted) => remounted,
         Err(e) => return unmounted(e),
     };
-    let mut response = run_exec(req).await;
+    let stop = async move {
+        let _ = ending.wait_for(|ending| *ending).await;
+        sleep(EXEC_GRACE).await;
+    };
+    let mut response = run_exec_until(req, stop).await;
     response.burst = Some(burst::totals());
     response.remounted = remounted;
 
@@ -146,6 +165,10 @@ fn unmounted(error: anyhow::Error) -> Response {
 async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
     let reply = match serde_json::from_str::<McpRequest>(&body) {
         Err(e) => Some(rpc_error(None, format!("invalid request json: {e}"))),
+        Ok(request) if *state.ending.borrow() => Some(rpc_error(
+            request.message.get("id").cloned(),
+            TERMINATING.to_string(),
+        )),
         Ok(request) => {
             let id = request.message.get("id").cloned();
             match state.mcp.handle(request).await {
@@ -289,13 +312,30 @@ async fn suspend_hook(State(state): State<AppState>) -> (StatusCode, String) {
     (StatusCode::OK, String::new())
 }
 
-/// `/terminate` — flush and unmount the workspace so its last writes reach the server. Answers
-/// 500, with what may be lost, when the client could not confirm them. The mount stays in state
-/// until it does, so a retried `/terminate` checks the same client again instead of answering 200.
+/// `/terminate` — end whatever may still write, then flush and unmount the workspace so its last
+/// writes reach the server. Services stop, a running exec gets `EXEC_GRACE`, new ones are refused,
+/// and what else uses the workspace is stopped, all within `QUIET_WAIT`. Answers 500, with what
+/// may be lost, unless the client exited cleanly. The mount stays in state until it does, so a
+/// retried `/terminate` checks the same client again instead of answering 200.
 async fn terminate_hook(State(state): State<AppState>) -> (StatusCode, String) {
-    let mut current = state.workspace.lock().await;
+    let quiet_by = Instant::now() + QUIET_WAIT;
+    state.ending.send_replace(true);
+    // An exec that does not end in time is stuck on the mount: the flush below fails with it.
+    let settle_by = quiet_by - USERS_WAIT;
+    let (_, _exec) = tokio::join!(
+        state.services.stop_all(settle_by),
+        timeout_at(settle_by, state.exec_lock.lock()),
+    );
+    let Ok(mut current) = timeout_at(quiet_by, state.workspace.lock()).await else {
+        let busy = anyhow::anyhow!("the workspace is still being mounted or flushed, try again");
+        return hook_failed("/terminate", busy);
+    };
     current.ended = true;
     if let Some(mounted) = current.mounted.as_mut() {
+        let left = mounted.stop_users(quiet_by).await;
+        if left > 0 {
+            eprintln!("/terminate: {left} processes still use the workspace");
+        }
         if let Err(e) = mount::unmount(mounted).await {
             return hook_failed("/terminate", e);
         }

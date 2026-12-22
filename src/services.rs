@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, Duration, Instant};
+use tokio::time::{sleep, timeout_at, Duration, Instant};
 
 use crate::kill_group;
 
@@ -32,6 +32,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HEALTHY_RUN: Duration = Duration::from_secs(10);
 const LOG_KEEP_BYTES: u64 = 512 * 1024;
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
+/// How often a service that was asked to stop is looked for.
+const STOP_POLL: Duration = Duration::from_millis(50);
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/bin";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -64,6 +66,8 @@ pub struct ServiceStatus {
 #[derive(Default)]
 pub struct ServiceHost {
     running: Mutex<HashMap<String, Supervised>>,
+    /// Set by `stop_all`: the VM ends and starts nothing any more.
+    ended: AtomicBool,
 }
 
 struct Supervised {
@@ -101,6 +105,9 @@ impl ServiceHost {
         env.sort();
         let boot = std::fs::read_to_string(BOOT_ID_FILE).unwrap_or_default();
         let mut running = self.running.lock().await;
+        if self.ended.load(Ordering::SeqCst) {
+            bail!("the VM is terminating");
+        }
 
         let wanted: Vec<&str> = request.services.iter().map(|s| s.name.as_str()).collect();
         let gone: Vec<String> = running
@@ -165,6 +172,38 @@ impl ServiceHost {
         status.sort_by(|a, b| a.name.cmp(&b.name));
 
         Ok(status)
+    }
+
+    /// Stops every service for good, for the end of the VM: SIGTERM, and SIGKILL to what is left
+    /// of its group half-way to `deadline`.
+    pub async fn stop_all(&self, deadline: Instant) {
+        self.ended.store(true, Ordering::SeqCst);
+        let Ok(mut running) = timeout_at(deadline, self.running.lock()).await else {
+            return;
+        };
+        let groups: Vec<libc::pid_t> = running
+            .drain()
+            .filter_map(|(_, service)| {
+                service.task.abort();
+                let pid = service.progress.child.swap(0, Ordering::SeqCst);
+                (pid != 0).then_some(pid as libc::pid_t)
+            })
+            .collect();
+        drop(running);
+        let signal = |group: libc::pid_t, signal: libc::c_int| {
+            // SAFETY: killpg only sends a signal, to a group `spawn` made.
+            unsafe { libc::killpg(group, signal) == 0 }
+        };
+        for group in &groups {
+            signal(*group, libc::SIGTERM);
+        }
+        let kill_at = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
+        while Instant::now() < kill_at && groups.iter().any(|group| signal(*group, 0)) {
+            sleep(STOP_POLL).await;
+        }
+        for group in &groups {
+            signal(*group, libc::SIGKILL);
+        }
     }
 }
 
@@ -397,6 +436,32 @@ mod tests {
         );
         host.declare(request(&root, vec![])).await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The VM ends: services stop before the last flush, may save first, and none starts again.
+    #[tokio::test]
+    async fn stopped_services_stay_stopped() {
+        let root = std::env::temp_dir().join(format!("services-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let host = ServiceHost::default();
+        let command =
+            "trap 'echo saved > saved; exit 0' TERM; echo > ready; while :; do sleep 0.05; done";
+        let services = || vec![spec("web", command)];
+        host.declare(request(&root, services())).await.unwrap();
+        while !root.join("ready").exists() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        host.stop_all(Instant::now() + Duration::from_secs(2)).await;
+        let saved = std::fs::read_to_string(root.join("saved")).unwrap_or_default();
+        std::fs::remove_file(root.join("ready")).unwrap();
+        let refused = host.declare(request(&root, services())).await;
+        sleep(Duration::from_millis(1_500)).await;
+        let again = root.join("ready").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(saved, "saved\n");
+        assert!(refused.is_err());
+        assert!(!again, "a service started again");
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@
 //! `POST /workspace/token` only replaces the file, so a fresh token reaches the live mount with
 //! no flush and no remount.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -35,14 +36,20 @@ pub const TOKEN_PATH: &str = "/workspace/token";
 pub const STATE_DIR: &str = "/var/lib/byeol";
 
 const BYEOL_BINARY: &str = "byeol";
-// The hook timeouts are 10 s (`suspendTimeoutInSeconds`, `terminateTimeoutInSeconds`).
-const EXIT_WAIT: Duration = Duration::from_secs(4);
+// The hook timeouts are 10 s (`suspendTimeoutInSeconds`, `terminateTimeoutInSeconds`). A
+// terminate spends `QUIET_WAIT`, then `UNMOUNT_FLUSH_WAIT`, then `EXIT_WAIT` at most.
+const EXIT_WAIT: Duration = Duration::from_secs(3);
 const FLUSH_RETRY: Duration = Duration::from_millis(250);
 const LOG_TAIL_LINES: usize = 3;
 const MOUNT_POLL: Duration = Duration::from_millis(100);
 const MOUNT_WAIT: Duration = Duration::from_secs(15);
+/// How long `/terminate` gives services, a running exec and whoever else uses the workspace to
+/// end before the last flush.
+pub const QUIET_WAIT: Duration = Duration::from_secs(2);
 const SUSPEND_FLUSH_WAIT: Duration = Duration::from_secs(8);
-const UNMOUNT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+const UNMOUNT_FLUSH_WAIT: Duration = Duration::from_secs(4);
+/// How often a process that was asked to end is looked for.
+const USERS_POLL: Duration = Duration::from_millis(50);
 
 /// Asks the filesystem at a mount root to make every change durable. Blocking.
 type SyncFn = fn(&Path) -> std::io::Result<()>;
@@ -105,6 +112,47 @@ pub struct WorkspaceMount {
     pub mounted: Option<Mount>,
     /// `/terminate` came: a mount that is gone stays gone.
     pub ended: bool,
+}
+
+impl Mount {
+    /// Stops every process that works in the mount or holds a file of it open, detached jobs
+    /// too: SIGTERM first, SIGKILL half-way to `deadline`. Answers how many are left then.
+    pub async fn stop_users(&self, deadline: Instant) -> usize {
+        let kill_at = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
+        let mut asked = HashSet::new();
+        loop {
+            let users = self.users();
+            let killing = Instant::now() >= kill_at;
+            if users.is_empty() || Instant::now() >= deadline {
+                return users.len();
+            }
+            for pid in users {
+                if !killing && !asked.insert(pid) {
+                    continue;
+                }
+                let signal = if killing {
+                    libc::SIGKILL
+                } else {
+                    libc::SIGTERM
+                };
+                // SAFETY: kill only sends a signal, to a process seen using this mount.
+                unsafe { libc::kill(pid, signal) };
+            }
+            sleep(USERS_POLL).await;
+        }
+    }
+
+    /// The processes whose working directory, program, open files or mappings are in the mount,
+    /// without this server and the client.
+    fn users(&self) -> Vec<libc::pid_t> {
+        let own = [std::process::id(), self.child.id().unwrap_or(0)];
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok());
+
+        pids.filter(|pid| !own.contains(pid) && uses(*pid, &self.point))
+            .map(|pid| pid as libc::pid_t)
+            .collect()
+    }
 }
 
 impl WorkspaceMount {
@@ -304,11 +352,10 @@ pub async fn flush(point: &str) -> anyhow::Result<()> {
 }
 
 /// Flush, then ask `byeol mount` to unmount (SIGTERM) and wait for it to exit. Ok only when the
-/// client confirmed every change on the server: by a flush, or by exiting cleanly, which it does
-/// only once it shipped everything. A client that exits with an error has logged `NOT SHIPPED`
-/// or a lost lease, and the error carries that line. A client still running is left mounted, so
-/// it keeps shipping until the VM ends, unless its changes were already flushed. On an error the
-/// caller keeps `mount` and may call again: that checks the same client, and never confirms more.
+/// client exited cleanly, which it does only once it shipped everything: a flush alone says
+/// nothing about writes made after it. A client that exits with an error has logged `NOT SHIPPED`
+/// or a lost lease, and the error carries that line. One still running is left to ship until the
+/// VM ends. On an error the caller keeps `mount` and may call again: that checks the same client.
 pub async fn unmount(mount: &mut Mount) -> anyhow::Result<()> {
     unmount_with(mount, UNMOUNT_FLUSH_WAIT, EXIT_WAIT, sync_root).await
 }
@@ -395,11 +442,10 @@ async fn stop_with(
     match (timeout(exit_wait, mount.child.wait()).await, flushed) {
         (Ok(Ok(status)), _) => exited(mount, status).await,
         (Ok(Err(error)), _) => Err(anyhow::Error::from(error).context("wait for byeol mount")),
-        (Err(_), Ok(())) => {
-            eprintln!("byeol: {point} flushed but still busy after {exit_wait:?}, detached");
-            detach(&point);
-            Ok(())
-        }
+        (Err(_), Ok(())) => Err(anyhow!(
+            "byeol mount of {point} was flushed and is still running after {exit_wait:?}: what was \
+             written since the flush may be lost"
+        )),
         (Err(_), Err(error)) => Err(error.context(format!(
             "byeol mount of {point} still running after {exit_wait:?}, its changes may be lost"
         ))),
@@ -455,6 +501,24 @@ fn sync_root(root: &Path) -> std::io::Result<()> {
     }
 
     dir.sync_all()
+}
+
+/// True when process `pid` uses something at or below `point`. One that is gone or belongs to
+/// someone this server may not look into does not.
+fn uses(pid: u32, point: &str) -> bool {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let inside = |link: PathBuf| std::fs::read_link(link).is_ok_and(|to| to.starts_with(point));
+    let mut files = std::fs::read_dir(proc.join("fd"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let maps = std::fs::read_to_string(proc.join("maps")).unwrap_or_default();
+
+    ["cwd", "exe", "root"]
+        .iter()
+        .any(|link| inside(proc.join(link)))
+        || files.any(|file| inside(file.path()))
+        || maps.contains(&format!(" {point}/"))
 }
 
 fn log_path(namespace: &str) -> PathBuf {
@@ -934,14 +998,59 @@ mod tests {
         }
     }
 
-    // Flushed before SIGTERM, so a client kept busy by an open file does not mean loss.
+    // Whoever keeps the client busy may have written after the flush: only a clean exit says that
+    // everything reached the server.
     #[tokio::test]
-    async fn an_unmount_flushed_but_busy_succeeds() {
+    async fn an_unmount_flushed_but_busy_fails() {
         let (mut mount, dir) = fake_mount("").await;
         let unmounted = unmount_with(&mut mount, SHORT, SHORT, sync_ok).await;
         std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = format!("{:#}", unmounted.expect_err("still running"));
 
-        unmounted.expect("confirmed");
+        assert!(error.contains("still running"), "{error}");
+        assert!(error.contains("may be lost"), "{error}");
+    }
+
+    // A detached job, which no process group reaches, is stopped with whatever else uses the
+    // workspace: asked first, killed when it does not listen. Others are left alone.
+    #[tokio::test]
+    async fn processes_that_use_the_workspace_are_stopped() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (mount, dir) = fake_mount("").await;
+        let sh = |script: &str, cwd: &str| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", script]).current_dir(cwd).kill_on_drop(true);
+            sh.process_group(0).spawn().expect("spawn")
+        };
+        let mut polite = sh(
+            "trap 'echo saved > saved; exit 0' TERM; echo > ready; while :; do sleep 0.05; done",
+            &mount.point,
+        );
+        let mut deaf = sh(
+            &format!(
+                "trap '' TERM; exec 7>{}/deaf; while :; do sleep 0.05; done",
+                mount.point
+            ),
+            "/",
+        );
+        let mut other = sh("sleep 30", "/");
+        let point = PathBuf::from(&mount.point);
+        while !point.join("ready").exists() || !point.join("deaf").exists() {
+            sleep(MOUNT_POLL).await;
+        }
+        let left = mount
+            .stop_users(Instant::now() + Duration::from_secs(2))
+            .await;
+        let saved = std::fs::read_to_string(point.join("saved")).unwrap_or_default();
+        let ended = polite.wait().await.expect("polite");
+        let killed = deaf.wait().await.expect("deaf");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert_eq!(left, 0);
+        assert_eq!((saved.as_str(), ended.code()), ("saved\n", Some(0)));
+        assert_eq!(killed.signal(), Some(libc::SIGKILL));
+        assert!(other.try_wait().expect("other").is_none());
     }
 
     #[tokio::test]
