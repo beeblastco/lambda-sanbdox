@@ -335,14 +335,12 @@ async fn execute_request(
         .context("failed to write code file")?;
 
     let path_str = script_path.display().to_string();
-    let mut bash_command = match req.mounted {
-        true => format!("cp {} {path_str} && exec {interpreter}", written.display()),
-        false => interpreter.to_string(),
-    };
-    for word in std::iter::once(&path_str).chain(&req.args) {
-        let quoted = shlex::try_quote(word).map_err(|e| anyhow!("invalid argument: {e}"))?;
-        bash_command.push(' ');
-        bash_command.push_str(&quoted);
+    let mut words = vec![interpreter, &path_str];
+    words.extend(req.args.iter().map(String::as_str));
+    let mut bash_command = shlex::try_join(words).map_err(|e| anyhow!("invalid argument: {e}"))?;
+    if req.mounted {
+        let copy = shlex::try_join(["cp", &written.display().to_string(), &path_str])?;
+        bash_command = format!("{copy} && exec {bash_command}");
     }
 
     // A namespaced workspace is the shared mount, no place for temp files like Chromium's.
