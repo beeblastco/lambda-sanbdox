@@ -86,6 +86,13 @@ pub struct TokenPush {
     pub token: String,
 }
 
+/// Body of `POST /workspace/end`.
+#[derive(Default, Deserialize)]
+pub struct EndRequest {
+    /// Where to look for mounts in a VM without a workspace.
+    pub root: Option<String>,
+}
+
 /// Writes that were lost. It comes with every answer until a request acknowledges its `id`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Notice {
@@ -213,10 +220,12 @@ impl WorkspaceMount {
     }
 
     /// For a harness that deletes the VM next: `end` with more time, for every mount under the
-    /// root. The exit code and output of `byeol session`; the VM serves on when it is kept.
-    pub async fn release(&self) -> anyhow::Result<Output> {
-        let root = self.wanted.as_ref().context("this VM has no workspace")?;
-        let args = ["down", "--stop-users", "10", "--all", &root.root];
+    /// workspace's root, or under `root` in a VM without one. The exit code and output of
+    /// `byeol session`; the VM serves on when it is kept.
+    pub async fn release(&self, root: Option<&str>) -> anyhow::Result<Output> {
+        let own = self.wanted.as_ref().map(|wanted| wanted.root.as_str());
+        let root = own.or(root).context("this VM has no workspace")?;
+        let args = ["down", "--stop-users", "10", "--all", root];
 
         self.byeol(&args, None, END_DOWN_WAIT, None).await
     }
@@ -601,7 +610,7 @@ mod tests {
         assert!(mount.renew("v2.next").await.is_some());
         mount.flush().await.expect("flush");
         mount.end().await.expect("end");
-        let released = mount.release().await.expect("release");
+        let released = mount.release(Some("/other")).await.expect("release");
 
         let up = "session up --server byeol.example.com:7000 --tls";
         assert!(!first.replaced && released.status.success());

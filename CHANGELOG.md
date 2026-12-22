@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"workspace_unavailable"` or `"workspace_unmounted"`. `/run` refuses a namespace that
   `/exec` would, and answers 409 when the VM already runs another workspace. So does an
   exec that names another folder than the one mounted. `POST /workspace/end` ends the
-  running exec, saves the workspace and unmounts it before a release.
+  running exec, saves the workspace and unmounts it before a release, also in a VM
+  without a workspace (`{"root"}`).
 
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.
