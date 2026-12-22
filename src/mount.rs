@@ -8,20 +8,21 @@
 //! Any code the agent runs as root can still read the file `byeol` keeps it in, so the token must
 //! stay scoped to this one disk.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{error::Elapsed, timeout};
 
 use crate::validate_namespace;
 
 /// Path the harness posts a fresh mount token to.
 pub const TOKEN_PATH: &str = "/workspace/token";
+/// Path the harness posts to before it deletes the VM.
+pub const END_PATH: &str = "/workspace/end";
 
 pub(crate) const BYEOL_BINARY: &str = "byeol";
 /// `byeol session`'s own exit codes.
@@ -38,6 +39,10 @@ const RENEW_WAIT: Duration = Duration::from_secs(5);
 const SUSPEND_WAIT: Duration = Duration::from_secs(8);
 /// With `QUIET_WAIT` before it, within the 10 s of `terminateTimeoutInSeconds`.
 const TERMINATE_WAIT: Duration = Duration::from_secs(7);
+/// How long `END_PATH` waits for an exec that is still mounting. With `END_DOWN_WAIT` after it,
+/// within the 70 s the harness waits.
+pub const END_LOCK_WAIT: Duration = Duration::from_secs(33);
+const END_DOWN_WAIT: Duration = Duration::from_secs(30);
 /// How long `/terminate` gives services and a running exec to end before the last flush.
 pub const QUIET_WAIT: Duration = Duration::from_secs(2);
 /// What `byeol session` may take past its own `--timeout`.
@@ -93,6 +98,9 @@ pub struct Notice {
 struct Answer {
     error: Option<String>,
     notice: Option<Notice>,
+    /// `up` made a new mount.
+    #[serde(default)]
+    fresh: bool,
 }
 
 /// A mounted workspace, ready for an exec.
@@ -117,8 +125,8 @@ pub struct WorkspaceMount {
     client: PathBuf,
     /// With the latest token the harness sent.
     wanted: Option<Workspace>,
-    /// The device number of the mount that was up last.
-    device: Option<u64>,
+    /// The workspace was mounted once.
+    mounted: bool,
     /// `/terminate` came: the workspace is not mounted again.
     pub ended: bool,
 }
@@ -128,7 +136,7 @@ impl Default for WorkspaceMount {
         WorkspaceMount {
             client: BYEOL_BINARY.into(),
             wanted: None,
-            device: None,
+            mounted: false,
             ended: false,
         }
     }
@@ -149,11 +157,25 @@ impl WorkspaceMount {
         Ok(self.point())
     }
 
-    /// Before a namespaced exec: the workspace is mounted, again if it has to be. `ack` is the
-    /// newest notice the harness passed on. None when `/run` asked for no workspace.
-    pub async fn ready(&mut self, ack: Option<u64>) -> Result<Option<Ready>, NotReady> {
-        if self.wanted.is_none() {
+    /// Before an exec that names the folder `asked`: the workspace is mounted, again if it has to
+    /// be. `ack` is the newest notice the harness passed on. None when `/run` asked for no
+    /// workspace.
+    pub async fn ready(
+        &mut self,
+        asked: &Path,
+        ack: Option<u64>,
+    ) -> Result<Option<Ready>, NotReady> {
+        let Some(point) = self.point() else {
             return Ok(None);
+        };
+        if asked != Path::new(&point) {
+            return Err(NotReady {
+                error: "workspace_unavailable",
+                why: format!(
+                    "this VM has its workspace at {point}, not {}",
+                    asked.display()
+                ),
+            });
         }
 
         self.up(ack, EXEC_WAIT).await.map(Some)
@@ -190,6 +212,15 @@ impl WorkspaceMount {
         why.map_or(Ok(()), |why| Err(anyhow!(why)))
     }
 
+    /// For a harness that deletes the VM next: `end` with more time, for every mount under the
+    /// root. The exit code and output of `byeol session`; the VM serves on when it is kept.
+    pub async fn release(&self) -> anyhow::Result<Output> {
+        let root = self.wanted.as_ref().context("this VM has no workspace")?;
+        let args = ["down", "--stop-users", "10", "--all", &root.root];
+
+        self.byeol(&args, None, END_DOWN_WAIT, None).await
+    }
+
     /// Where the workspace belongs, mounted or not.
     pub fn point(&self) -> Option<String> {
         self.wanted
@@ -209,7 +240,7 @@ impl WorkspaceMount {
         };
 
         self.wanted.as_ref().is_some_and(|wanted| {
-            let retoken = self.device.is_some() && wanted.byeol.token != asked.byeol.token;
+            let retoken = self.mounted && wanted.byeol.token != asked.byeol.token;
             retoken || place(wanted) != place(asked)
         })
     }
@@ -219,7 +250,7 @@ impl WorkspaceMount {
         if self.ended {
             return refused("workspace_unmounted", "the VM is terminating".to_string());
         }
-        let (Some(wanted), Some(point)) = (&self.wanted, self.point()) else {
+        let Some(wanted) = &self.wanted else {
             return Ok(Ready::default());
         };
         let ack = ack.map(|id| id.to_string());
@@ -228,7 +259,16 @@ impl WorkspaceMount {
         args.extend(ack.iter().flat_map(|id| ["--ack", id]));
         let (code, answer) = match self.session(&args, wait, Some(&wanted.byeol.token)).await {
             Ok(answered) => answered,
-            Err(error) => return refused("workspace_unmounted", format!("{error:#}")),
+            Err(error) => {
+                // A mount that is slow to answer may still hold unsaved writes.
+                let late = error.is::<Elapsed>();
+                let name = if late {
+                    "workspace_unavailable"
+                } else {
+                    "workspace_unmounted"
+                };
+                return refused(name, format!("{error:#}"));
+            }
         };
         if code != 0 {
             let error = match code {
@@ -237,12 +277,11 @@ impl WorkspaceMount {
             };
             return refused(error, answer.text());
         }
-        let device = std::fs::metadata(point).ok().map(|root| root.dev());
-        let before = std::mem::replace(&mut self.device, device);
+        let before = std::mem::replace(&mut self.mounted, true);
 
         Ok(Ready {
             notice: answer.notice,
-            replaced: before.is_some() && before != device,
+            replaced: before && answer.fresh,
         })
     }
 
@@ -256,28 +295,13 @@ impl WorkspaceMount {
         Ok((code, (code != 0).then(|| answer.text())))
     }
 
-    /// `byeol session <args> <mount point>`. The environment is cleared, so nothing inherited
-    /// rides along, and the token never becomes an argument.
     async fn session(
         &self,
         args: &[&str],
         wait: Duration,
         token: Option<&str>,
     ) -> anyhow::Result<(i32, Answer)> {
-        let mut command = Command::new(&self.client);
-        command
-            .arg("session")
-            .args(args)
-            .args(["--json", "--timeout", &wait.as_secs().to_string()])
-            .args(self.point())
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .envs(token.map(|token| ("BYEOL_TOKEN", token)))
-            .stdin(Stdio::null());
-        let output = timeout(wait + ANSWER_SLACK, command.output())
-            .await
-            .map_err(|_| anyhow!("byeol session did not answer within {wait:?}"))?
-            .context("this image has no byeol to mount the workspace with")?;
+        let output = self.byeol(args, self.point(), wait, token).await?;
         let answer = serde_json::from_slice(&output.stdout).map_err(|_| {
             anyhow!(
                 "this image has no byeol that knows `byeol session` ({}): {}",
@@ -287,6 +311,33 @@ impl WorkspaceMount {
         })?;
 
         Ok((output.status.code().unwrap_or(-1), answer))
+    }
+
+    /// `byeol session <args> [<mount point>]`. The environment is cleared, so nothing inherited
+    /// rides along, and the token never becomes an argument.
+    async fn byeol(
+        &self,
+        args: &[&str],
+        point: Option<String>,
+        wait: Duration,
+        token: Option<&str>,
+    ) -> anyhow::Result<Output> {
+        let mut command = Command::new(&self.client);
+        command
+            .arg("session")
+            .args(args)
+            .args(["--json", "--timeout", &wait.as_secs().to_string()])
+            .args(point)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .envs(token.map(|token| ("BYEOL_TOKEN", token)))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+
+        timeout(wait + ANSWER_SLACK, command.output())
+            .await
+            .with_context(|| format!("byeol session did not answer within {wait:?}"))?
+            .context("this image has no byeol to mount the workspace with")
     }
 }
 
@@ -524,6 +575,11 @@ mod tests {
         (mount, dir)
     }
 
+    /// The folder an exec for the VM's own workspace asks for.
+    fn own(mount: &WorkspaceMount) -> PathBuf {
+        mount.point().expect("a workspace").into()
+    }
+
     fn calls(dir: &Path) -> Vec<String> {
         let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
         let point = format!(" {}/root/{NS}", dir.display());
@@ -535,14 +591,20 @@ mod tests {
     #[tokio::test]
     async fn every_step_is_one_byeol_session_command() {
         let (mut mount, dir) = fake("say 0 null null");
-        let first = mount.ready(None).await.expect("up").expect("a workspace");
-        mount.ready(Some(7)).await.expect("up again");
+        let asked = own(&mount);
+        let first = mount
+            .ready(&asked, None)
+            .await
+            .expect("up")
+            .expect("a workspace");
+        mount.ready(&asked, Some(7)).await.expect("up again");
         assert!(mount.renew("v2.next").await.is_some());
         mount.flush().await.expect("flush");
         mount.end().await.expect("end");
+        let released = mount.release().await.expect("release");
 
         let up = "session up --server byeol.example.com:7000 --tls";
-        assert!(!first.replaced);
+        assert!(!first.replaced && released.status.success());
         assert_eq!(
             calls(&dir),
             [
@@ -551,6 +613,10 @@ mod tests {
                 format!("v2.next||{up} --json --timeout 5"),
                 "||session flush --json --timeout 8".to_string(),
                 "||session down --stop-users 1 --json --timeout 7".to_string(),
+                format!(
+                    "||session down --stop-users 10 --all {}/root --json --timeout 30",
+                    dir.display()
+                ),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -560,7 +626,11 @@ mod tests {
     async fn an_exec_hears_what_was_lost_and_why_there_is_no_mount() {
         let lost = r#"say 0 null '{"id": 9, "text": "killed"}'"#;
         let (mut mount, dir) = fake(lost);
-        let ready = mount.ready(None).await.expect("up").expect("a workspace");
+        let ready = mount
+            .ready(&own(&mount), None)
+            .await
+            .expect("up")
+            .expect("a workspace");
         assert_eq!(ready.notice.expect("a notice").text, "killed");
         let _ = std::fs::remove_dir_all(dir);
 
@@ -587,11 +657,45 @@ mod tests {
             ),
         ] {
             let (mut mount, dir) = fake(script);
-            let refused = mount.ready(None).await.expect_err("no mount");
+            let refused = mount.ready(&own(&mount), None).await.expect_err("no mount");
             assert_eq!(refused.error, error);
             assert!(refused.why.contains(why), "{}", refused.why);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    // The harness deletes a VM that says "unmounted", so a slow mount and a wrong name never do.
+    #[tokio::test]
+    async fn a_mount_that_is_slow_and_an_exec_for_another_folder_keep_the_vm() {
+        let (mut mount, dir) = fake("sleep 30");
+        let late = mount.up(None, Duration::ZERO).await.expect_err("no answer");
+        assert_eq!(late.error, "workspace_unavailable");
+        assert!(late.why.contains("did not answer"), "{}", late.why);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (mut mount, dir) = fake("say 0 null null");
+        let other = Path::new("/other").join(NS);
+        let refused = mount.ready(&other, None).await.expect_err("another root");
+        assert_eq!(refused.error, "workspace_unavailable");
+        assert_eq!(calls(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn services_start_again_on_every_new_mount_but_the_first() {
+        let (mut mount, dir) = fake("echo '{\"fresh\": true}'");
+        let first = mount
+            .ready(&own(&mount), None)
+            .await
+            .expect("up")
+            .expect("a workspace");
+        let next = mount
+            .ready(&own(&mount), None)
+            .await
+            .expect("up")
+            .expect("a workspace");
+        assert!(!first.replaced && next.replaced);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A lost write stays an error of `/terminate`; before a suspend no wait brings it back.
@@ -613,14 +717,21 @@ mod tests {
     #[tokio::test]
     async fn a_vm_without_a_workspace_and_one_that_ends_mount_nothing() {
         let mut none = WorkspaceMount::default();
-        assert!(none.ready(None).await.expect("no workspace").is_none());
+        assert!(none
+            .ready(Path::new("/w"), None)
+            .await
+            .expect("no workspace")
+            .is_none());
         assert!(none.renew("token").await.is_none());
         none.flush().await.expect("nothing to flush");
         none.end().await.expect("nothing to end");
 
         let (mut mount, dir) = fake("say 0 null null");
         mount.ended = true;
-        let refused = mount.ready(None).await.expect_err("terminating");
+        let refused = mount
+            .ready(&own(&mount), None)
+            .await
+            .expect_err("terminating");
         assert_eq!(refused.error, "workspace_unmounted");
         assert_eq!(calls(&dir), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(dir);

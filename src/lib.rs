@@ -178,18 +178,24 @@ fn runtime_program(runtime: &str) -> anyhow::Result<(&'static str, String)> {
     ))
 }
 
+/// The folder a namespaced exec asks for. None for an ephemeral one.
+pub fn namespaced_dir(req: &ExecRequest) -> Option<PathBuf> {
+    let root = req
+        .workspace_root
+        .clone()
+        .or_else(|| std::env::var("SANDBOX_WORKSPACE_MOUNT_PATH").ok())
+        .unwrap_or_else(|| DEFAULT_WORKSPACE_ROOT.to_string());
+
+    Some(mount::mount_point(&root, req.namespace.as_ref()?).into())
+}
+
 fn resolve_workspace(req: &ExecRequest) -> Result<(PathBuf, bool), anyhow::Error> {
-    match &req.namespace {
-        Some(ns) => {
-            if !validate_namespace(ns) {
+    match namespaced_dir(req) {
+        Some(dir) => {
+            if !req.namespace.as_deref().is_some_and(validate_namespace) {
                 return Err(anyhow!("invalid namespace: must match fs-[a-f0-9]{{40}}"));
             }
-            let root = req
-                .workspace_root
-                .clone()
-                .or_else(|| std::env::var("SANDBOX_WORKSPACE_MOUNT_PATH").ok())
-                .unwrap_or_else(|| DEFAULT_WORKSPACE_ROOT.to_string());
-            Ok((PathBuf::from(root).join(ns), false))
+            Ok((dir, false))
         }
         None => Ok((
             PathBuf::from("/tmp/agent-workspace").join(Uuid::new_v4().to_string()),
@@ -240,13 +246,16 @@ pub async fn run_exec_until(req: ExecRequest, stop: impl Future<Output = ()>) ->
         Err(e) => return error_response(&req.runtime, started, e.to_string(), String::new()),
     };
 
-    if let Err(e) = fs::create_dir_all(&workspace).await {
-        return error_response(
-            &req.runtime,
-            started,
-            format!("failed to create workspace: {e}"),
-            String::new(),
-        );
+    // Nothing is made or written in a mounted one from out here: its mount may just have gone.
+    if !req.mounted {
+        if let Err(e) = fs::create_dir_all(&workspace).await {
+            return error_response(
+                &req.runtime,
+                started,
+                format!("failed to create workspace: {e}"),
+                String::new(),
+            );
+        }
     }
 
     let result = match execute_request(&req, &workspace, started, stop).await {
@@ -317,12 +326,19 @@ async fn execute_request(
     // A unique script in the workspace root preserves python/node relative imports
     // without letting parallel MicroVMs overwrite or remove each other's program.
     let script_path = workspace.join(&script_name);
-    fs::write(&script_path, &req.code)
+    let written = match req.mounted {
+        true => Path::new("/tmp").join(&script_name),
+        false => script_path.clone(),
+    };
+    fs::write(&written, &req.code)
         .await
         .context("failed to write code file")?;
 
     let path_str = script_path.display().to_string();
-    let mut bash_command = interpreter.to_string();
+    let mut bash_command = match req.mounted {
+        true => format!("cp {} {path_str} && exec {interpreter}", written.display()),
+        false => interpreter.to_string(),
+    };
     for word in std::iter::once(&path_str).chain(&req.args) {
         let quoted = shlex::try_quote(word).map_err(|e| anyhow!("invalid argument: {e}"))?;
         bash_command.push(' ');
@@ -342,10 +358,13 @@ async fn execute_request(
         true => mount::bash_in(workspace),
         false => Command::new("bash"),
     };
+    // `byeol session exec` goes there itself, once it knows the mount is up.
+    if !req.mounted {
+        command.current_dir(workspace);
+    }
     command
         .arg("-lc")
         .arg(&bash_command)
-        .current_dir(workspace)
         .env_clear()
         .env("HOME", workspace)
         .env("TMPDIR", tmpdir)
@@ -369,6 +388,7 @@ async fn execute_request(
     // Remove this run's unique script so it never lingers in a persistent workspace.
     // Best-effort: the sync below flushes the unlink too.
     let _ = fs::remove_file(&script_path).await;
+    let _ = fs::remove_file(&written).await;
 
     // Hand the run's writes still in the kernel's page cache (a file a background process
     // keeps open) to the Byeol client, which ships them within about a second, so the next
@@ -389,7 +409,7 @@ async fn execute_request(
             stderr.push('\n');
         }
         stderr.push_str(&match run.stopped {
-            true => "execution stopped: the VM is terminating".to_string(),
+            true => "execution stopped: the VM is terminating or being released".to_string(),
             false => format!("execution timed out after {} ms", req.timeout_ms),
         });
         // The killed child is reaped asynchronously, so RUSAGE_CHILDREN may not yet

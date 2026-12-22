@@ -6,6 +6,7 @@
 //!     takes the sandbox request JSON and returns a structured exec response.
 //!     `POST /mcp` relays one JSON-RPC message to a stdio MCP server it keeps running.
 //!     `POST /workspace/token` rewrites the token file the workspace mount reads.
+//!     `POST /workspace/end` stops the running exec and saves the workspace before a release.
 //!     `POST /services` sets the services the server keeps running.
 //!   - **:9000** — the lifecycle hooks Lambda calls (`/run` mounts the workspace's
 //!     Byeol disk; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
@@ -25,8 +26,11 @@ use axum::{
 use lambda_microvm_agent_sandbox::{
     burst,
     mcp::{McpHost, McpRequest},
-    mount::{self, NotReady, TokenPush, Workspace, WorkspaceMount, QUIET_WAIT, TOKEN_PATH},
-    run_exec_until,
+    mount::{
+        self, NotReady, TokenPush, Workspace, WorkspaceMount, END_LOCK_WAIT, END_PATH, QUIET_WAIT,
+        TOKEN_PATH,
+    },
+    namespaced_dir, run_exec_until,
     services::{ServiceHost, ServicesRequest},
     ExecRequest, ExecResponse, MAX_REQUEST_BYTES,
 };
@@ -52,6 +56,8 @@ struct AppState {
     workspace: Arc<Mutex<WorkspaceMount>>,
     // True once `/terminate` came: nothing starts any more and a running exec is stopped.
     ending: watch::Sender<bool>,
+    // Counts the `END_PATH` requests: each stops the execs that came before it.
+    released: watch::Sender<u64>,
     // Stdio MCP servers started by `/mcp`, alive for as long as the VM.
     mcp: Arc<McpHost>,
     // Supervised services from `/services`, alive for as long as the VM.
@@ -64,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
         exec_lock: Arc::new(Mutex::new(())),
         workspace: Arc::new(Mutex::new(WorkspaceMount::default())),
         ending: watch::Sender::new(false),
+        released: watch::Sender::new(0),
         mcp: Arc::new(McpHost::default()),
         services: Arc::new(ServiceHost::default()),
     };
@@ -76,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(mcp_handler))
         .route("/services", post(services_handler))
         .route(TOKEN_PATH, post(put_token_handler))
+        .route(END_PATH, post(end_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state.clone());
 
@@ -126,6 +134,7 @@ async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
             return Json(invalid_request(format!("invalid request json: {e}"))).into_response()
         }
     };
+    let mut released = state.released.subscribe();
     let _guard = state.exec_lock.lock().await;
     let mut ending = state.ending.subscribe();
     if *ending.borrow_and_update() {
@@ -134,21 +143,30 @@ async fn exec_handler(State(state): State<AppState>, body: String) -> Response {
             why: TERMINATING.to_string(),
         });
     }
-    let ready = match req.namespace.is_some() {
-        true => state.workspace.lock().await.ready(req.ack).await,
-        false => Ok(None),
+    let ready = match namespaced_dir(&req) {
+        Some(asked) => state.workspace.lock().await.ready(&asked, req.ack).await,
+        None => Ok(None),
     };
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => return refused(why),
     };
+    if released.has_changed().unwrap_or(false) {
+        return refused(NotReady {
+            error: "workspace_unavailable",
+            why: "the VM is being released".to_string(),
+        });
+    }
     req.mounted = ready.is_some();
     let ready = ready.unwrap_or_default();
     if ready.replaced {
         state.services.restart().await;
     }
     let stop = async move {
-        let _ = ending.wait_for(|ending| *ending).await;
+        tokio::select! {
+            _ = ending.wait_for(|ending| *ending) => {}
+            _ = released.changed() => {}
+        }
         sleep(EXEC_GRACE).await;
     };
     let mut response = run_exec_until(req, stop).await;
@@ -290,6 +308,32 @@ async fn put_token_handler(
     }
 
     (StatusCode::OK, String::new())
+}
+
+/// `POST /workspace/end` — for a harness that deletes the VM next: stop the running exec after
+/// `EXEC_GRACE`, then what else uses the workspace, save it and take it down. Never waits for that
+/// exec to end by itself. Answers like `/exec`, with what `byeol session down --json` said. The VM
+/// is not over: when something could not be saved and it is kept, the next exec mounts again.
+async fn end_handler(State(state): State<AppState>) -> Response {
+    let locked_by = Instant::now() + END_LOCK_WAIT;
+    state.released.send_modify(|count| *count += 1);
+    let _exec = timeout_at(locked_by, state.exec_lock.lock()).await;
+    let Ok(workspace) = timeout_at(locked_by, state.workspace.lock()).await else {
+        return refused(NotReady {
+            error: "workspace_unavailable",
+            why: "the workspace is still being mounted, try again".to_string(),
+        });
+    };
+    let output = match workspace.release().await {
+        Ok(output) => output,
+        Err(e) => return Json(invalid_request(format!("{e:#}"))).into_response(),
+    };
+    let mut response = invalid_request(String::from_utf8_lossy(&output.stderr).into_owned());
+    response.ok = output.status.success();
+    response.exit_code = output.status.code();
+    response.stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    Json(response).into_response()
 }
 
 /// Mount `workspace` unless it is mounted already. Holds the exec lock so no exec runs before

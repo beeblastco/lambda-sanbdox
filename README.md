@@ -352,7 +352,7 @@ Every exec starts from a cleared environment with `HOME` set to its workspace, s
 After a persistent run finishes, the handler calls `sync(2)`, which hands writes still in the page cache to the Byeol client; it ships them to the server within about a second. `/suspend` and `/terminate` make every change durable on the server first, and answer 500 with the reason in the body when they could not:
 
 - `/suspend` runs `byeol session flush` for up to 8 s. A 500 means changes that could still be saved are not on the server yet. Writes that are lost already do not hold it up: the next exec says so in `notice`.
-- `/terminate` first ends whatever may still write, within 2 s: services get SIGTERM and are not started again, a running exec has 1 s left before its process group is killed (its answer says `execution stopped: the VM is terminating`), and new execs, services and MCP calls are refused (409 for `/exec`). Then it runs `byeol session down` for up to 7 s, which stops any other process that uses the workspace, saves it and unmounts it. It answers 200 only when everything is on the server. A retried `/terminate` asks the same mount again.
+- `/terminate` first ends whatever may still write, within 2 s: services get SIGTERM and are not started again, a running exec has 1 s left before its process group is killed (its answer says `execution stopped`), and new execs, services and MCP calls are refused (409 for `/exec`). Then it runs `byeol session down` for up to 7 s, which stops any other process that uses the workspace, saves it and unmounts it. It answers 200 only when everything is on the server. A retried `/terminate` asks the same mount again.
 
 Both fit the 10 s `suspendTimeoutInSeconds` and `terminateTimeoutInSeconds`.
 
@@ -362,10 +362,12 @@ Both fit the 10 s `suspendTimeoutInSeconds` and `terminateTimeoutInSeconds`.
 
 Before each namespaced exec the server runs `byeol session up` again, which costs a few milliseconds on a healthy mount. A mount that died or lost its place on the disk is replaced, services start again on the new one, and when writes were lost the answer carries `"notice": {"id", "text"}`. The same notice comes with every answer until a request sends its id as `"ack"`. The command itself, and every service that works in the workspace, runs through `byeol session exec`, so it does not start at all while the workspace is not mounted. When there is no mount to run on, `/exec` runs nothing and answers **409** with the usual body, the reason in `stderr` and an `"error"`:
 
-- `"workspace_unavailable"`: not now, say because the server does not answer. The mount may still hold unsaved writes, so try again and keep the VM.
+- `"workspace_unavailable"`: not now, say because the server or the mount does not answer in time, or the VM is being released. The mount may still hold unsaved writes, so try again and keep the VM. Also for a `namespace` or `workspace_root` other than the ones `/run` mounted.
 - `"workspace_unmounted"`: the server refuses the token, say. The harness pushes a fresh token and tries again, or replaces the VM.
 
-Each runtime script uses a unique hidden name in the workspace root. This prevents parallel MicroVM executions from overwriting or deleting each other's scripts while preserving `python`/`node` relative imports. The script is removed after its run.
+Each runtime script uses a unique hidden name in the workspace root. This prevents parallel MicroVM executions from overwriting or deleting each other's scripts while preserving `python`/`node` relative imports. The script is removed after its run. On a mounted workspace it is written to `/tmp` first and copied there by the command itself, so nothing lands on the bare folder when the mount is gone.
+
+Before a harness deletes a VM that runs it posts to `POST /workspace/end` on `:8080`. That does not wait behind the running exec: it ends it after 1 s (its answer says `execution stopped`), refuses those that wait, stops what else uses a mount under the workspace root, saves and unmounts, all within 65 s. It answers like `/exec`, with the exit code and JSON of `byeol session down`: 0 is saved, 3 is lost, anything else means keep the VM and try again. The VM serves on, and its next namespaced exec mounts again.
 
 ---
 
