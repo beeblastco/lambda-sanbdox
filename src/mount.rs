@@ -107,7 +107,7 @@ struct Answer {
 #[derive(Debug, Default)]
 pub struct Ready {
     pub notice: Option<Notice>,
-    /// Another mount than the last exec's: what still runs on that one has to start again.
+    /// The first `up` to answer for this mount: what may still run on an older one starts again.
     pub replaced: bool,
 }
 
@@ -277,11 +277,11 @@ impl WorkspaceMount {
             };
             return refused(error, answer.text());
         }
-        let before = std::mem::replace(&mut self.mounted, true);
+        self.mounted = true;
 
         Ok(Ready {
             notice: answer.notice,
-            replaced: before && answer.fresh,
+            replaced: answer.fresh,
         })
     }
 
@@ -682,19 +682,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn services_start_again_on_every_new_mount_but_the_first() {
-        let (mut mount, dir) = fake("echo '{\"fresh\": true}'");
-        let first = mount
-            .ready(&own(&mount), None)
-            .await
-            .expect("up")
-            .expect("a workspace");
-        let next = mount
-            .ready(&own(&mount), None)
-            .await
-            .expect("up")
-            .expect("a workspace");
-        assert!(!first.replaced && next.replaced);
+    async fn services_start_again_on_every_new_mount_also_after_an_up_that_timed_out() {
+        let (mut mount, dir) = fake(r#"echo "{\"fresh\": $(cat ${0%byeol}fresh)}""#);
+        // Its mount came up later, and services started on it.
+        assert!(mount.up(None, Duration::ZERO).await.is_err());
+        for fresh in [true, false] {
+            std::fs::write(dir.join("fresh"), fresh.to_string()).expect("write");
+            let ready = mount.ready(&own(&mount), None).await.expect("up");
+            assert_eq!(ready.expect("a workspace").replaced, fresh);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
