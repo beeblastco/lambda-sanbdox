@@ -10,23 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **BREAKING: workspaces mount from Byeol, not S3.** `/run` reads
-  `workspace.byeol` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`
-  and runs `byeol mount --token-file` on a 0600 token file under `/var/lib/byeol`;
+  `workspace.byeol` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`;
   a payload with the old shape fails the hook. The image ships `byeol` and `fuse3`
-  instead of `mount-s3`, `fuse` and `fuse-libs`. `POST /workspace/credentials` is
-  replaced by `POST /workspace/token` (`{"token"}`), which only rewrites that file:
-  the live mount reads it before its token expires. `/suspend` makes the workspace durable
-  on the server, and `/terminate` does the same, then unmounts. Both answer 500 with
-  the reason when the client cannot confirm the changes reached the server; a retried
-  `/terminate` checks the same client again rather than answering 200. `/terminate` stops
-  services, a running exec and every other user of the workspace first, and answers 200
-  only when the client exited cleanly. Once `/run` was
-  asked for a workspace, a namespaced exec whose mount died, or lost its place on the
-  disk to another writer with writes it had not sent, mounts it again first and
-  says so in `remounted`, or answers 409 with `"error": "workspace_unmounted"` and runs
-  nothing. The token file goes only once the client has exited, and `/run` refuses a
-  namespace that `/exec` would, and answers 409 when the VM already runs another
-  workspace. `/suspend` answers 500 when the workspace's mount is gone.
+  instead of `mount-s3`, `fuse` and `fuse-libs`, and needs a `byeol` that knows
+  `byeol session`. `POST /workspace/credentials` is replaced by
+  `POST /workspace/token` (`{"token"}`). `/suspend` makes the workspace durable on the
+  server; `/terminate` stops services, a running exec and every other user of the
+  workspace, saves it and unmounts. Both answer 500 with the reason while changes are
+  not on the server. A namespaced exec mounts a dead or lost workspace again first and
+  runs only inside it. Lost writes are in `notice` until a request acknowledges them
+  with `ack`. Without a mount it answers 409 and runs nothing, with `"error"`
+  `"workspace_unavailable"` or `"workspace_unmounted"`. `/run` refuses a namespace that
+  `/exec` would, and answers 409 when the VM already runs another workspace.
 
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.

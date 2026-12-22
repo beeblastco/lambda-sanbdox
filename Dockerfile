@@ -114,13 +114,13 @@ RUN ARCH=$(uname -m) \
     && chmod +x /usr/local/bin/rg \
     && rm -rf /tmp/rg.tar.gz "/tmp/ripgrep-${RIPGREP_VERSION}-${RG_TARGET}"
 
-# Copy the compiled server binary and the Byeol client. Running byeol fails the build when
-# it cannot load on this glibc, instead of failing every workspace mount at run time.
+# Copy the compiled server binary and the Byeol client. Running byeol fails the build when it
+# cannot load on this glibc or does not know `session`, instead of every mount at run time.
 COPY --from=builder /build/target/release/sandbox-server /usr/local/bin/sandbox-server
 COPY --from=byeol /byeol /usr/local/bin/byeol
 RUN chmod +x /usr/local/bin/sandbox-server /usr/local/bin/byeol \
-    && { byeol 2>&1 || true; } | grep -q "usage: byeol" \
-    && mkdir -p /tmp/agent-workspace /mnt/workspaces /var/lib/byeol
+    && { byeol session 2>&1 || true; } | grep -q "byeol session up" \
+    && mkdir -p /tmp/agent-workspace /mnt/workspaces
 
 # The exec API (8080, proxied from external 443) and the lifecycle hooks (9000) must
 # both be exposed — Lambda calls hooks over the guest network namespace.

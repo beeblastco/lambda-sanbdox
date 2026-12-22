@@ -88,8 +88,13 @@ struct Progress {
 }
 
 impl ServiceHost {
-    /// Makes the supervised set exactly `request.services` and answers their state.
-    pub async fn declare(&self, request: ServicesRequest) -> anyhow::Result<Vec<ServiceStatus>> {
+    /// Makes the supervised set exactly `request.services` and answers their state. One that works
+    /// under `mount`, the workspace, runs only while that is mounted.
+    pub async fn declare(
+        &self,
+        request: ServicesRequest,
+        mount: Option<&str>,
+    ) -> anyhow::Result<Vec<ServiceStatus>> {
         let dir = PathBuf::from(&request.dir);
         validate(&request, &dir)?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -127,6 +132,9 @@ impl ServiceHost {
                 Some(cwd) => work_dir.join(cwd),
                 None => work_dir.clone(),
             };
+            let mount = mount
+                .map(PathBuf::from)
+                .filter(|root| cwd.starts_with(root));
             let started = (spec.clone(), cwd.clone(), env.clone());
             if let Some(service) = running.get(&spec.name) {
                 if service.started == started && service.dir == dir {
@@ -141,7 +149,7 @@ impl ServiceHost {
             )?;
             let task = tokio::spawn(supervise(
                 spec.clone(),
-                cwd,
+                (cwd, mount),
                 env.clone(),
                 dir.clone(),
                 progress.clone(),
@@ -172,6 +180,16 @@ impl ServiceHost {
         status.sort_by(|a, b| a.name.cmp(&b.name));
 
         Ok(status)
+    }
+
+    /// Starts every running service again: the mount it worked on was replaced.
+    pub async fn restart(&self) {
+        for service in self.running.lock().await.values() {
+            let pid = service.progress.child.load(Ordering::SeqCst);
+            if pid != 0 {
+                kill_group(pid);
+            }
+        }
     }
 
     /// Stops every service for good, for the end of the VM: SIGTERM, and SIGKILL to what is left
@@ -243,7 +261,7 @@ fn validate(request: &ServicesRequest, dir: &Path) -> anyhow::Result<()> {
 /// The restart loop: one run of the command at a time, its output appended to the log.
 async fn supervise(
     spec: ServiceSpec,
-    cwd: PathBuf,
+    place: (PathBuf, Option<PathBuf>),
     env: Vec<(String, String)>,
     dir: PathBuf,
     progress: Arc<Progress>,
@@ -256,7 +274,7 @@ async fn supervise(
         trim_log(&file("log"));
         let _ = std::fs::write(file("state"), "running\n");
         let began = Instant::now();
-        match spawn(&spec, &cwd, &env, &file("log")) {
+        match spawn(&spec, &place, &env, &file("log")) {
             Ok(mut child) => {
                 progress
                     .child
@@ -282,7 +300,7 @@ async fn supervise(
 
 fn spawn(
     spec: &ServiceSpec,
-    cwd: &Path,
+    (cwd, mount): &(PathBuf, Option<PathBuf>),
     env: &[(String, String)],
     log: &Path,
 ) -> anyhow::Result<tokio::process::Child> {
@@ -291,10 +309,16 @@ fn spawn(
         .append(true)
         .open(log)?;
     let err = out.try_clone()?;
-    let child = Command::new("bash")
+    let mut command = match mount {
+        Some(mount) => crate::mount::bash_in(mount),
+        None => Command::new("bash"),
+    };
+    // Again inside, as the workspace's own bash starts in its root.
+    let cwd = shlex::try_quote(cwd.to_str().context("cwd is not UTF-8")?)?;
+    let child = command
         .arg("-lc")
-        .arg(&spec.command)
-        .current_dir(cwd)
+        .arg(format!("cd {cwd} || exit 1\n{}", spec.command))
+        .current_dir("/")
         .env_clear()
         .env("PATH", PATH)
         .env("TMPDIR", "/tmp")
@@ -371,10 +395,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("services-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let host = ServiceHost::default();
-        host.declare(request(
-            &root,
-            vec![spec("flappy", "echo $GREETING; exit 1")],
-        ))
+        host.declare(
+            request(&root, vec![spec("flappy", "echo $GREETING; exit 1")]),
+            None,
+        )
         .await
         .unwrap();
         sleep(Duration::from_millis(3_500)).await;
@@ -389,7 +413,7 @@ mod tests {
             "{sup}"
         );
 
-        host.declare(request(&root, vec![])).await.unwrap();
+        host.declare(request(&root, vec![]), None).await.unwrap();
         assert!(!root.join("services/flappy.sup").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -400,7 +424,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let host = ServiceHost::default();
         let first = host
-            .declare(request(&root, vec![spec("web", "sleep 30")]))
+            .declare(request(&root, vec![spec("web", "sleep 30")]), None)
             .await
             .unwrap();
         assert_eq!(first[0].state, "running");
@@ -416,7 +440,7 @@ mod tests {
             sleep(Duration::from_millis(100)).await;
         }
         assert_ne!(pid, 0, "the service never started");
-        host.declare(request(&root, vec![spec("web", "sleep 30")]))
+        host.declare(request(&root, vec![spec("web", "sleep 30")]), None)
             .await
             .unwrap();
         assert_eq!(
@@ -427,14 +451,14 @@ mod tests {
             pid
         );
 
-        host.declare(request(&root, vec![spec("web", "sleep 31")]))
+        host.declare(request(&root, vec![spec("web", "sleep 31")]), None)
             .await
             .unwrap();
         assert!(
             crate::wait_gone(pid as libc::pid_t).await,
             "old run still alive"
         );
-        host.declare(request(&root, vec![])).await.unwrap();
+        host.declare(request(&root, vec![]), None).await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -447,14 +471,16 @@ mod tests {
         let command =
             "trap 'echo saved > saved; exit 0' TERM; echo > ready; while :; do sleep 0.05; done";
         let services = || vec![spec("web", command)];
-        host.declare(request(&root, services())).await.unwrap();
+        host.declare(request(&root, services()), None)
+            .await
+            .unwrap();
         while !root.join("ready").exists() {
             sleep(Duration::from_millis(50)).await;
         }
         host.stop_all(Instant::now() + Duration::from_secs(2)).await;
         let saved = std::fs::read_to_string(root.join("saved")).unwrap_or_default();
         std::fs::remove_file(root.join("ready")).unwrap();
-        let refused = host.declare(request(&root, services())).await;
+        let refused = host.declare(request(&root, services()), None).await;
         sleep(Duration::from_millis(1_500)).await;
         let again = root.join("ready").exists();
         let _ = std::fs::remove_dir_all(&root);
@@ -464,17 +490,38 @@ mod tests {
         assert!(!again, "a service started again");
     }
 
+    // Its workspace is down, say while its mount is replaced: a run now would write beside it.
+    #[tokio::test]
+    async fn a_service_waits_for_its_workspace() {
+        let root = std::env::temp_dir().join(format!("services-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let host = ServiceHost::default();
+        let services = vec![spec("web", "echo > started; sleep 30")];
+        let mount = root.display().to_string();
+        host.declare(request(&root, services), Some(&mount))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(1_500)).await;
+        let started = root.join("started").exists();
+        let restarts: u64 = read(&root, "web.restarts").parse().unwrap_or(0);
+        host.stop_all(Instant::now()).await;
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(!started, "it ran on the bare folder");
+        assert!(restarts > 0, "it is tried again");
+    }
+
     #[tokio::test]
     async fn a_bad_name_is_refused() {
         let host = ServiceHost::default();
         let root = std::env::temp_dir();
         for name in ["../etc", "Web", "", "-x"] {
             assert!(host
-                .declare(request(&root, vec![spec(name, "true")]))
+                .declare(request(&root, vec![spec(name, "true")]), None)
                 .await
                 .is_err());
         }
         let twice = vec![spec("a", "true"), spec("a", "true")];
-        assert!(host.declare(request(&root, twice)).await.is_err());
+        assert!(host.declare(request(&root, twice), None).await.is_err());
     }
 }

@@ -102,6 +102,14 @@ pub struct ExecRequest {
 
     #[serde(default)]
     pub env: HashMap<String, String>,
+
+    /// The newest `notice` that reached a reader: it does not come back.
+    #[serde(default)]
+    pub ack: Option<u64>,
+
+    /// Set by the server: the workspace is a mount, and nothing may run beside it.
+    #[serde(skip)]
+    pub mounted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,11 +140,10 @@ pub struct ExecResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<burst::BurstTotals>,
 
-    /// Why the workspace had to be mounted again before this run: its client had died, or had lost
-    /// its place on the disk to another writer. What an earlier run wrote and never synced may be
-    /// lost, and is in the second case. Filled in by the server.
+    /// Writes to the workspace that were lost before this run, until a request acknowledges it.
+    /// Filled in by the server.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub remounted: Option<String>,
+    pub notice: Option<mount::Notice>,
 }
 
 fn default_runtime() -> String {
@@ -211,7 +218,7 @@ fn error_response(
         truncated: false,
         cpu_usec: None,
         burst: None,
-        remounted: None,
+        notice: None,
     }
 }
 
@@ -331,7 +338,10 @@ async fn execute_request(
         workspace.as_path()
     };
 
-    let mut command = Command::new("bash");
+    let mut command = match req.mounted {
+        true => mount::bash_in(workspace),
+        false => Command::new("bash"),
+    };
     command
         .arg("-lc")
         .arg(&bash_command)
@@ -396,7 +406,7 @@ async fn execute_request(
             truncated: stdout_cut || stderr_cut,
             cpu_usec: None,
             burst: None,
-            remounted: None,
+            notice: None,
         });
     };
 
@@ -412,7 +422,7 @@ async fn execute_request(
         truncated: stdout_cut || stderr_cut,
         cpu_usec: Some(run.cpu_usec),
         burst: None,
-        remounted: None,
+        notice: None,
     })
 }
 
@@ -605,6 +615,8 @@ mod exec_tests {
             timeout_ms,
             args: Vec::new(),
             env: HashMap::new(),
+            ack: None,
+            mounted: false,
         }
     }
 
