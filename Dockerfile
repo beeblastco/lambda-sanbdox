@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
 # ─── Build stage ───
-FROM rust:1.96.0-bookworm AS builder
+# Base images are pinned by digest: a moved tag cannot change what is built.
+FROM rust:1.96.0-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.toml
 COPY Cargo.lock Cargo.lock
@@ -10,18 +11,41 @@ COPY src src
 RUN cargo build --release --locked --bin sandbox-server
 
 
+# ─── Byeol stage ───
+#
+# The Byeol client the /run hook mounts workspaces with: the release asset for this arch,
+# checked against the sha256 pinned here. It must run on this base's glibc (2.34), so build it
+# on AL2023 or statically. To test a local build, put it in a directory as `byeol` and replace
+# this stage: docker buildx build --build-context byeol=<that directory> .
+FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS byeol
+
+ARG BYEOL_VERSION=v0.1.0
+ARG BYEOL_SHA256_AARCH64=
+ARG BYEOL_SHA256_X86_64=
+RUN ARCH=$(uname -m) \
+    && case "$ARCH" in \
+         aarch64) SHA="$BYEOL_SHA256_AARCH64" ;; \
+         x86_64) SHA="$BYEOL_SHA256_X86_64" ;; \
+         *) SHA="" ;; \
+       esac \
+    && if [ -z "$SHA" ]; then echo "no byeol sha256 pinned for $ARCH: set BYEOL_SHA256_*" && exit 1; fi \
+    && curl -fsSL -o /byeol \
+       "https://github.com/beeblastco/byeol/releases/download/${BYEOL_VERSION}/byeol-${ARCH}-unknown-linux-gnu" \
+    && echo "${SHA}  /byeol" | sha256sum -c - \
+    && chmod 755 /byeol
+
+
 # ─── Runtime stage ───
 #
 # The AWS Lambda MicroVM managed base image. Lambda boots a Firecracker MicroVM
 # from this OS, then runs this container's CMD as a long-lived server. This is
 # not a Lambda custom runtime, RIE, or Runtime API image.
-FROM public.ecr.aws/lambda/microvms:al2023-minimal AS runtime
+FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS runtime
 
-# Toolchain the agent's bash/python/node code expects, plus fuse + util-linux so the
-# /run hook can mount the workspace with mountpoint-s3.
+# Toolchain the agent's bash/python/node code expects, plus fuse3 (fusermount3) and
+# util-linux (mountpoint) so the /run hook can mount the workspace with byeol.
 # Packages: git, jq, tar, gzip, unzip, which, findutils, procps-ng, util-linux,
-#           python3, python3-pip, shadow-utils, ca-certificates, fuse, fuse-libs,
-#           mount-s3, nodejs.
+#           python3, python3-pip, shadow-utils, ca-certificates, fuse3, nodejs.
 RUN dnf install -y \
     git \
     jq \
@@ -36,35 +60,66 @@ RUN dnf install -y \
     python3-pip \
     shadow-utils \
     ca-certificates \
-    fuse \
-    fuse-libs \
-    mount-s3 \
-    && curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - \
+    fuse3 \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# Node 22 from NodeSource's signed RPM repo instead of its piped setup script: the signing key
+# is checked against the sha256 pinned here before rpm trusts it, and dnf checks every package.
+ARG NODESOURCE_KEY_SHA256=cfb2b38ceed5893e02d77a9fb3755f70eeea40e5740505fd02307f0814bc3519
+RUN curl -fsSL -o /tmp/nodesource.key https://rpm.nodesource.com/gpgkey/ns-operations-public.key \
+    && echo "${NODESOURCE_KEY_SHA256}  /tmp/nodesource.key" | sha256sum -c - \
+    && rpm --import /tmp/nodesource.key \
+    && rm /tmp/nodesource.key \
+    && printf '%s\n' '[nodesource-nodejs]' \
+       'baseurl=https://rpm.nodesource.com/pub_22.x/nodistro/nodejs/$basearch' \
+       'priority=9' 'enabled=1' 'gpgcheck=1' 'module_hotfixes=1' \
+       > /etc/yum.repos.d/nodesource-nodejs.repo \
     && dnf install -y nodejs \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# Install uv (Python package manager) system-wide (not under /root).
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
-    && mv /root/.local/bin/uv /usr/local/bin/uv \
-    && mv /root/.local/bin/uvx /usr/local/bin/uvx
+# uv (Python package manager), system-wide: the release archive for this arch, checked against
+# the sha256 pinned here instead of a piped install script.
+ARG UV_VERSION=0.13.15
+ARG UV_SHA256_X86_64=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+ARG UV_SHA256_AARCH64=9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767
+RUN ARCH=$(uname -m) \
+    && case "$ARCH" in \
+         aarch64) SHA="$UV_SHA256_AARCH64" ;; \
+         x86_64) SHA="$UV_SHA256_X86_64" ;; \
+         *) echo "unsupported arch for uv: $ARCH" && exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/uv.tar.gz \
+       "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${ARCH}-unknown-linux-gnu.tar.gz" \
+    && echo "${SHA}  /tmp/uv.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/uv.tar.gz -C /tmp \
+    && mv "/tmp/uv-${ARCH}-unknown-linux-gnu/uv" "/tmp/uv-${ARCH}-unknown-linux-gnu/uvx" /usr/local/bin/ \
+    && rm -rf /tmp/uv.tar.gz "/tmp/uv-${ARCH}-unknown-linux-gnu"
 
 # Install ripgrep — the harness `grep` tool shells out to `rg`. AL2023's default
 # dnf repos don't carry ripgrep, so fetch the official static release binary.
 ARG RIPGREP_VERSION=14.1.1
+ARG RIPGREP_SHA256_X86_64=4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e
+ARG RIPGREP_SHA256_AARCH64=c827481c4ff4ea10c9dc7a4022c8de5db34a5737cb74484d62eb94a95841ab2f
 RUN ARCH=$(uname -m) \
-    && if [ "$ARCH" = "aarch64" ]; then RG_TARGET="aarch64-unknown-linux-gnu"; \
+    && if [ "$ARCH" = "aarch64" ]; then RG_TARGET="aarch64-unknown-linux-gnu"; SHA="$RIPGREP_SHA256_AARCH64"; \
+       elif [ "$ARCH" = "x86_64" ]; then RG_TARGET="x86_64-unknown-linux-musl"; SHA="$RIPGREP_SHA256_X86_64"; \
        else echo "unsupported arch for ripgrep: $ARCH" && exit 1; fi \
     && curl -fsSL -o /tmp/rg.tar.gz \
        "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-${RG_TARGET}.tar.gz" \
+    && echo "${SHA}  /tmp/rg.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/rg.tar.gz -C /tmp \
     && mv "/tmp/ripgrep-${RIPGREP_VERSION}-${RG_TARGET}/rg" /usr/local/bin/rg \
     && chmod +x /usr/local/bin/rg \
     && rm -rf /tmp/rg.tar.gz "/tmp/ripgrep-${RIPGREP_VERSION}-${RG_TARGET}"
 
-# Copy the compiled server binary.
+# Copy the compiled server binary and the Byeol client. Running byeol fails the build when it
+# cannot load on this glibc or does not know `session`, instead of every mount at run time.
 COPY --from=builder /build/target/release/sandbox-server /usr/local/bin/sandbox-server
-RUN chmod +x /usr/local/bin/sandbox-server \
+COPY --from=byeol /byeol /usr/local/bin/byeol
+RUN chmod +x /usr/local/bin/sandbox-server /usr/local/bin/byeol \
+    && { byeol session 2>&1 || true; } | grep -q "byeol session up" \
     && mkdir -p /tmp/agent-workspace /mnt/workspaces
 
 # The exec API (8080, proxied from external 443) and the lifecycle hooks (9000) must
@@ -75,7 +130,7 @@ EXPOSE 8080 9000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
     CMD curl -fsS http://localhost:8080/healthz || exit 1
 
-# Stays root: mount-s3 needs CAP_SYS_ADMIN for FUSE, and the MicroVM is the isolation boundary.
+# Stays root: byeol needs CAP_SYS_ADMIN for FUSE, and the MicroVM is the isolation boundary.
 # checkov:skip=CKV_DOCKER_3: the server mounts and unmounts FUSE workspaces, which requires root
 CMD ["/usr/local/bin/sandbox-server"]
 

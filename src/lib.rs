@@ -3,21 +3,23 @@
 //! Spawns bash/python/node subprocesses in isolated workspaces, captures output,
 //! enforces timeouts, and returns structured JSON responses. `run_exec` is driven
 //! by the long-lived MicroVM HTTP server in `main.rs` (`POST /exec`). The
-//! persistent-workspace S3 mount is set up by the `/run` lifecycle hook via the
+//! persistent-workspace Byeol mount is set up by the `/run` lifecycle hook via the
 //! [`mount`] module.
 //!
 //! Workspace modes:
 //!   - Persistent: `namespace` provided → uses `{workspace_root}/{namespace}`, never cleaned up.
-//!     Files persist across calls via the S3 mount the `/run` hook established.
+//!     Files persist across calls via the Byeol mount the `/run` hook established.
 //!   - Ephemeral: no `namespace` → fresh /tmp/agent-workspace/<uuid>, cleaned up after.
 
 pub mod burst;
 pub mod mcp;
 pub mod mount;
+pub mod services;
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::LazyLock;
@@ -47,10 +49,9 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 const DEFAULT_WORKSPACE_ROOT: &str = "/mnt/workspaces";
 
-// Tool caches on VM-local disk. HOME can be the S3 workspace mount (a namespaced
-// exec, or a caller pointing HOME there), which is slow and refuses the rename and
-// append npm and pip rely on. pip, uv, Playwright and Chromium follow XDG; npm
-// does not.
+// Tool caches on VM-local disk. HOME can be the workspace mount (a namespaced exec,
+// or a caller pointing HOME there), shared and shipped to the server, which a cache
+// has no reason to be. pip, uv, Playwright and Chromium follow XDG; npm does not.
 const CACHE_ENV: [(&str, &str); 2] = [
     ("XDG_CACHE_HOME", "/tmp/.cache"),
     ("npm_config_cache", "/tmp/.cache/npm"),
@@ -83,7 +84,7 @@ pub struct ExecRequest {
     pub code: String,
 
     /// Workspace namespace (`fs-[a-f0-9]{40}`). When set, uses a persistent workspace
-    /// at `{workspace_root}/{namespace}` backed by the MicroVM S3 mount. When omitted,
+    /// at `{workspace_root}/{namespace}` backed by the MicroVM Byeol mount. When omitted,
     /// an ephemeral /tmp workspace is used and cleaned up after the call.
     #[serde(default)]
     pub namespace: Option<String>,
@@ -101,6 +102,14 @@ pub struct ExecRequest {
 
     #[serde(default)]
     pub env: HashMap<String, String>,
+
+    /// The newest `notice` that reached a reader: it does not come back.
+    #[serde(default)]
+    pub ack: Option<u64>,
+
+    /// Set by the server: the workspace is a mount, and nothing may run beside it.
+    #[serde(skip)]
+    pub mounted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +139,11 @@ pub struct ExecResponse {
     /// the harness can bill burst. See [`burst`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<burst::BurstTotals>,
+
+    /// Writes to the workspace that were lost before this run, until a request acknowledges it.
+    /// Filled in by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<mount::Notice>,
 }
 
 fn default_runtime() -> String {
@@ -140,7 +154,7 @@ fn default_timeout_ms() -> u64 {
     30_000
 }
 
-fn validate_namespace(ns: &str) -> bool {
+pub(crate) fn validate_namespace(ns: &str) -> bool {
     if !ns.starts_with("fs-") {
         return false;
     }
@@ -149,8 +163,7 @@ fn validate_namespace(ns: &str) -> bool {
 }
 
 /// The interpreter for `runtime` and a unique script name to run it on. Bash
-/// scripts go through the interpreter too: mountpoint-s3 rejects chmod, so a script
-/// on the workspace mount can't be made executable.
+/// scripts go through the interpreter too, so a script needs no exec bit.
 fn runtime_program(runtime: &str) -> anyhow::Result<(&'static str, String)> {
     let (interpreter, extension) = match runtime {
         "bash" | "sh" => ("/bin/bash", "sh"),
@@ -165,18 +178,24 @@ fn runtime_program(runtime: &str) -> anyhow::Result<(&'static str, String)> {
     ))
 }
 
+/// The folder a namespaced exec asks for. None for an ephemeral one.
+pub fn namespaced_dir(req: &ExecRequest) -> Option<PathBuf> {
+    let root = req
+        .workspace_root
+        .clone()
+        .or_else(|| std::env::var("SANDBOX_WORKSPACE_MOUNT_PATH").ok())
+        .unwrap_or_else(|| DEFAULT_WORKSPACE_ROOT.to_string());
+
+    Some(mount::mount_point(&root, req.namespace.as_ref()?).into())
+}
+
 fn resolve_workspace(req: &ExecRequest) -> Result<(PathBuf, bool), anyhow::Error> {
-    match &req.namespace {
-        Some(ns) => {
-            if !validate_namespace(ns) {
+    match namespaced_dir(req) {
+        Some(dir) => {
+            if !req.namespace.as_deref().is_some_and(validate_namespace) {
                 return Err(anyhow!("invalid namespace: must match fs-[a-f0-9]{{40}}"));
             }
-            let root = req
-                .workspace_root
-                .clone()
-                .or_else(|| std::env::var("SANDBOX_WORKSPACE_MOUNT_PATH").ok())
-                .unwrap_or_else(|| DEFAULT_WORKSPACE_ROOT.to_string());
-            Ok((PathBuf::from(root).join(ns), false))
+            Ok((dir, false))
         }
         None => Ok((
             PathBuf::from("/tmp/agent-workspace").join(Uuid::new_v4().to_string()),
@@ -205,6 +224,7 @@ fn error_response(
         truncated: false,
         cpu_usec: None,
         burst: None,
+        notice: None,
     }
 }
 
@@ -213,6 +233,12 @@ fn error_response(
 /// mapped into an `ok: false` ExecResponse (this never returns an Err) so the HTTP
 /// layer always has a structured body to send back from the MicroVM HTTP endpoint.
 pub async fn run_exec(req: ExecRequest) -> ExecResponse {
+    run_exec_until(req, std::future::pending()).await
+}
+
+/// `run_exec`, whose code is killed with its process group once `stop` is done. The answer then
+/// says so in `stderr`.
+pub async fn run_exec_until(req: ExecRequest, stop: impl Future<Output = ()>) -> ExecResponse {
     let started = Instant::now();
 
     let (workspace, ephemeral) = match resolve_workspace(&req) {
@@ -220,16 +246,19 @@ pub async fn run_exec(req: ExecRequest) -> ExecResponse {
         Err(e) => return error_response(&req.runtime, started, e.to_string(), String::new()),
     };
 
-    if let Err(e) = fs::create_dir_all(&workspace).await {
-        return error_response(
-            &req.runtime,
-            started,
-            format!("failed to create workspace: {e}"),
-            String::new(),
-        );
+    // Nothing is made or written in a mounted one from out here: its mount may just have gone.
+    if !req.mounted {
+        if let Err(e) = fs::create_dir_all(&workspace).await {
+            return error_response(
+                &req.runtime,
+                started,
+                format!("failed to create workspace: {e}"),
+                String::new(),
+            );
+        }
     }
 
-    let result = match execute_request(&req, &workspace, started).await {
+    let result = match execute_request(&req, &workspace, started, stop).await {
         Ok(resp) => resp,
         Err(e) => error_response(
             &req.runtime,
@@ -255,6 +284,7 @@ async fn execute_request(
     req: &ExecRequest,
     workspace: &PathBuf,
     started: Instant,
+    stop: impl Future<Output = ()>,
 ) -> anyhow::Result<ExecResponse> {
     if req.code.len() > MAX_CODE_BYTES {
         return Err(anyhow!(
@@ -296,20 +326,25 @@ async fn execute_request(
     // A unique script in the workspace root preserves python/node relative imports
     // without letting parallel MicroVMs overwrite or remove each other's program.
     let script_path = workspace.join(&script_name);
-    fs::write(&script_path, &req.code)
+    let written = match req.mounted {
+        true => Path::new("/tmp").join(&script_name),
+        false => script_path.clone(),
+    };
+    fs::write(&written, &req.code)
         .await
         .context("failed to write code file")?;
 
     let path_str = script_path.display().to_string();
-    let mut bash_command = interpreter.to_string();
-    for word in std::iter::once(&path_str).chain(&req.args) {
-        let quoted = shlex::try_quote(word).map_err(|e| anyhow!("invalid argument: {e}"))?;
-        bash_command.push(' ');
-        bash_command.push_str(&quoted);
+    let mut words = vec![interpreter, &path_str];
+    words.extend(req.args.iter().map(String::as_str));
+    let mut bash_command = shlex::try_join(words).map_err(|e| anyhow!("invalid argument: {e}"))?;
+    if req.mounted {
+        let copy = shlex::try_join(["cp", &written.display().to_string(), &path_str])?;
+        bash_command = format!("{copy} && exec {bash_command}");
     }
 
-    // A namespaced workspace is the S3 mount, which refuses the rename and append
-    // temp-file users like Chromium rely on. An ephemeral one is already local.
+    // A namespaced workspace is the shared mount, no place for temp files like Chromium's.
+    // An ephemeral one is already local.
     let namespaced = req.namespace.is_some();
     let tmpdir = if namespaced {
         Path::new("/tmp")
@@ -317,11 +352,17 @@ async fn execute_request(
         workspace.as_path()
     };
 
-    let mut command = Command::new("bash");
+    let mut command = match req.mounted {
+        true => mount::bash_in(workspace),
+        false => Command::new("bash"),
+    };
+    // `byeol session exec` goes there itself, once it knows the mount is up.
+    if !req.mounted {
+        command.current_dir(workspace);
+    }
     command
         .arg("-lc")
         .arg(&bash_command)
-        .current_dir(workspace)
         .env_clear()
         .env("HOME", workspace)
         .env("TMPDIR", tmpdir)
@@ -340,24 +381,16 @@ async fn execute_request(
         command.env(key, value);
     }
 
-    let run = run_child(command, req.timeout_ms).await;
+    let run = run_child(command, req.timeout_ms, stop).await;
 
     // Remove this run's unique script so it never lingers in a persistent workspace.
     // Best-effort: the sync below flushes the unlink too.
     let _ = fs::remove_file(&script_path).await;
+    let _ = fs::remove_file(&written).await;
 
-    // Flush the bash tool's workspace writes (and the script removal above) to the
-    // S3 mount before the MicroVM suspends or terminates. Without this, files
-    // written via shell redirection can live only in the page cache and be lost on
-    // a replacement MicroVM. Ephemeral workspaces are deleted right after the run,
-    // so skip them.
-    //
-    // STOPGAP: this is a coarse per-run flush that only prevents silent data loss
-    // on replacement MicroVMs — it does not address cross-provider durability, hop-2
-    // S3 visibility lag, or multi-agent write conflicts. The intended final fix is
-    // a unified shared-data layer (Archil-style elastic POSIX FS, mountable across
-    // sandboxes) that owns durability + conflict resolution in one place. Tracked
-    // in filthy-panty #64; remove this flush once that layer lands.
+    // Hand the run's writes still in the kernel's page cache (a file a background process
+    // keeps open) to the Byeol client, which ships them within about a second, so the next
+    // reader on another mount or the file API sees them. Ephemeral workspaces are deleted.
     if namespaced {
         // SAFETY: sync() takes no arguments and has no failure mode; it flushes
         // all filesystem buffers.
@@ -373,14 +406,17 @@ async fn execute_request(
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
-        stderr.push_str(&format!("execution timed out after {} ms", req.timeout_ms));
+        stderr.push_str(&match run.stopped {
+            true => "execution stopped: the VM is terminating or being released".to_string(),
+            false => format!("execution timed out after {} ms", req.timeout_ms),
+        });
         // The killed child is reaped asynchronously, so RUSAGE_CHILDREN may not yet
         // reflect it. Omit the sample rather than report a misleading partial number.
         return Ok(ExecResponse {
             ok: false,
             runtime: req.runtime.clone(),
             exit_code: None,
-            timed_out: true,
+            timed_out: !run.stopped,
             duration_ms: started.elapsed().as_millis(),
             stdout,
             stderr,
@@ -388,6 +424,7 @@ async fn execute_request(
             truncated: stdout_cut || stderr_cut,
             cpu_usec: None,
             burst: None,
+            notice: None,
         });
     };
 
@@ -403,20 +440,26 @@ async fn execute_request(
         truncated: stdout_cut || stderr_cut,
         cpu_usec: Some(run.cpu_usec),
         burst: None,
+        notice: None,
     })
 }
 
-/// What one child run produced. `status` is `None` when the run timed out.
+/// What one child run produced. `status` is `None` when the run timed out or was `stopped`.
 struct ChildRun {
     status: Option<ExitStatus>,
+    stopped: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     cpu_usec: u64,
 }
 
-/// Spawn `command`, wait up to `timeout_ms` for it, and collect its capped output.
-/// A timeout kills the child's whole process group.
-async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<ChildRun> {
+/// Spawn `command`, wait up to `timeout_ms` or until `stop` for it, and collect its capped
+/// output. A timeout and a stop kill the child's whole process group.
+async fn run_child(
+    mut command: Command,
+    timeout_ms: u64,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<ChildRun> {
     let cpu_before = children_cpu_usec();
     let mut child = command.spawn().context("failed to run child process")?;
     let stdout = CappedReader::spawn(
@@ -427,14 +470,17 @@ async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<Chil
         child.stderr.take().context("stderr not piped")?,
         MAX_STDERR_SIZE,
     );
-    let waited = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    let (waited, stopped) = tokio::select! {
+        waited = timeout(Duration::from_millis(timeout_ms), child.wait()) => (waited.ok(), false),
+        _ = stop => (None, true),
+    };
     // Read right after the child is reaped, before the caller removes the script.
     let cpu_usec = children_cpu_usec().saturating_sub(cpu_before);
     let status = match waited {
-        Ok(status) => Some(status.context("failed to wait for child process")?),
+        Some(status) => Some(status.context("failed to wait for child process")?),
         // No wait after the kill: a child stuck in I/O on a hung FUSE mount ignores
         // SIGKILL. kill_on_drop hands it to tokio's background reaper instead.
-        Err(_) => {
+        None => {
             kill_process_group(&child);
             None
         }
@@ -443,6 +489,7 @@ async fn run_child(mut command: Command, timeout_ms: u64) -> anyhow::Result<Chil
 
     Ok(ChildRun {
         status,
+        stopped,
         stdout,
         stderr,
         cpu_usec,
@@ -586,6 +633,8 @@ mod exec_tests {
             timeout_ms,
             args: Vec::new(),
             env: HashMap::new(),
+            ack: None,
+            mounted: false,
         }
     }
 
@@ -603,6 +652,23 @@ mod exec_tests {
             "took {}ms",
             response.duration_ms
         );
+    }
+
+    /// A terminating VM stops the exec that runs: its group is killed and the answer says why.
+    #[tokio::test]
+    async fn a_stopped_exec_kills_its_group_and_says_so() {
+        let stop = tokio::time::sleep(std::time::Duration::from_millis(500));
+        let response =
+            super::run_exec_until(bash("sleep 30 & echo $!; sleep 30", 20_000), stop).await;
+        let pid: libc::pid_t = response.stdout.trim().parse().expect("pid");
+
+        assert!(!response.ok && !response.timed_out);
+        assert!(
+            response.stderr.contains("terminating"),
+            "{}",
+            response.stderr
+        );
+        assert!(super::wait_gone(pid).await);
     }
 
     #[tokio::test]
