@@ -356,14 +356,15 @@ fn checked(workspace: Option<Workspace>) -> anyhow::Result<Option<Workspace>> {
 /// is not mounted within `MOUNT_WAIT`.
 pub async fn mount(ws: &Workspace) -> anyhow::Result<Mount> {
     let point = mount_point(&ws.root, &ws.namespace);
+    // A mount left by an earlier server process finishes on its own, off this path. One whose
+    // client died has to go first: its point answers ENOTCONN and looks like no directory.
+    detach(&point);
     tokio::fs::create_dir_all(&point)
         .await
         .with_context(|| format!("create mount dir {point}"))?;
     tokio::fs::create_dir_all(STATE_DIR)
         .await
         .with_context(|| format!("create {STATE_DIR}"))?;
-    // A mount left by an earlier server process: let it finish on its own, off this path.
-    detach(&point);
     let token_file = token_path(&ws.namespace);
     write_token(&token_file, &ws.byeol.token)?;
     let log = log_path(&ws.namespace);
