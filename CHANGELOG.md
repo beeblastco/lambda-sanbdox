@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/terminate` checks the same client again rather than answering 200. `/terminate` stops
   services, a running exec and every other user of the workspace first, and answers 200
   only when the client exited cleanly. Once `/run` was
-  asked for a workspace, a namespaced exec whose mount died mounts it again first and
+  asked for a workspace, a namespaced exec whose mount died, or lost its place on the
+  disk to another writer with writes it had not sent, mounts it again first and
   says so in `remounted`, or answers 409 with `"error": "workspace_unmounted"` and runs
   nothing. The token file goes only once the client has exited, and `/run` refuses a
   namespace that `/exec` would, and answers 409 when the VM already runs another

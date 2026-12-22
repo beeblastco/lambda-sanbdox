@@ -114,8 +114,8 @@ async fn health() -> &'static str {
 
 /// `POST /exec` — parse the request, run it under the exec lock, return the result.
 /// Bad JSON yields a 200 + `ok:false` body so the harness gets a structured error
-/// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount died gets it
-/// mounted again first, and says so in `remounted`; when that fails it is refused with 409 and
+/// rather than an HTTP failure. A namespaced exec on a VM whose workspace mount died, or lost its
+/// place on the disk, gets it mounted again first, and says so in `remounted`; when that fails it is refused with 409 and
 /// `"error": "workspace_unmounted"`, with nothing run: its writes would land on the bare
 /// directory under the mount point and be lost. A VM that is terminating refuses every exec the
 /// same way, and stops one that runs after `EXEC_GRACE`.

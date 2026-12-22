@@ -41,11 +41,15 @@ const BYEOL_BINARY: &str = "byeol";
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 const FLUSH_RETRY: Duration = Duration::from_millis(250);
 const LOG_TAIL_LINES: usize = 3;
+/// How long processes that still use a mount that lost its place get to end.
+const LOST_QUIET_WAIT: Duration = Duration::from_secs(1);
 const MOUNT_POLL: Duration = Duration::from_millis(100);
 const MOUNT_WAIT: Duration = Duration::from_secs(15);
 /// How long `/terminate` gives services, a running exec and whoever else uses the workspace to
 /// end before the last flush.
 pub const QUIET_WAIT: Duration = Duration::from_secs(2);
+/// `byeol status` answers within about a second, with or without a server.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
 const SUSPEND_FLUSH_WAIT: Duration = Duration::from_secs(8);
 const UNMOUNT_FLUSH_WAIT: Duration = Duration::from_secs(4);
 /// How often a process that was asked to end is looked for.
@@ -92,10 +96,19 @@ pub struct TokenPush {
     pub token: String,
 }
 
+/// What `byeol status` says that decides whether a mount can still be used.
+#[derive(Deserialize)]
+struct ClientStatus {
+    lost: bool,
+    read_only_reason: Option<String>,
+}
+
 /// A running `byeol mount`, held so the hooks can flush it, stop it and hand it new tokens.
 pub struct Mount {
     pub point: String,
     pub token_file: PathBuf,
+    /// The `byeol` program that serves it and answers for it.
+    client: PathBuf,
     child: Child,
     log: PathBuf,
     /// SIGTERM was sent: a client shipping after it unmounted is not signalled again.
@@ -115,6 +128,34 @@ pub struct WorkspaceMount {
 }
 
 impl Mount {
+    /// Ends a mount that takes no more writes: its client has nothing left to send. Whoever still
+    /// uses it would keep a dead directory, so they are stopped too.
+    async fn discard(mut self) {
+        self.stop_users(Instant::now() + LOST_QUIET_WAIT).await;
+        if let Err(error) = self.child.kill().await {
+            eprintln!("byeol: could not stop the mount of {}: {error}", self.point);
+        }
+        detach(&self.point);
+    }
+
+    /// Why the client takes no more writes: another writer took its place on the disk, say while
+    /// the VM was suspended, and what it had not sent is gone. It stays so until the disk is
+    /// mounted again. None when it did not say so.
+    async fn lost(&self) -> Option<String> {
+        let mut status = client_command(&self.client);
+        status.arg("status").arg(&self.point).kill_on_drop(true);
+        let output = timeout(STATUS_WAIT, status.output()).await.ok()?.ok()?;
+        let status: ClientStatus = serde_json::from_slice(&output.stdout).ok()?;
+
+        status.lost.then(|| {
+            format!(
+                "byeol mount of {} lost its place on the disk and writes it had not sent were lost: {}",
+                self.point,
+                status.read_only_reason.unwrap_or_default()
+            )
+        })
+    }
+
     /// Stops every process that works in the mount or holds a file of it open, detached jobs
     /// too: SIGTERM first, SIGKILL half-way to `deadline`. Answers how many are left then.
     pub async fn stop_users(&self, deadline: Instant) -> usize {
@@ -156,8 +197,8 @@ impl Mount {
 }
 
 impl WorkspaceMount {
-    /// Before a namespaced exec: makes sure the client still runs, and mounts the workspace again
-    /// when it died. Ok says why it had to, None when the mount was up or no workspace is wanted;
+    /// Before a namespaced exec: makes sure the client still runs and has its place on the disk, and
+    /// mounts the workspace again when not. Ok says why it had to, None when the mount was up or no workspace is wanted;
     /// an error means there is no mount to run on.
     pub async fn ready(&mut self) -> anyhow::Result<Option<String>> {
         self.ready_with(|workspace| async move { mount(&workspace).await })
@@ -203,18 +244,18 @@ impl WorkspaceMount {
         if self.wanted.is_none() {
             return Ok(());
         }
-        let point = self.served().await?;
-        flush_with(&point, wait, sync).await?;
+        let mounted = self.served().await?;
+        flush_with(mounted, wait, sync).await?;
 
         // A client that went meanwhile left a bare directory, whose sync says nothing.
         self.served().await.map(|_| ())
     }
 
     /// Where the workspace is mounted, an error when its client died or its point is bare.
-    async fn served(&mut self) -> anyhow::Result<String> {
+    async fn served(&mut self) -> anyhow::Result<&Mount> {
         let down = match (self.down().await?, &self.mounted) {
             (None, Some(mounted)) if is_mounted(&mounted.point).await => {
-                return Ok(mounted.point.clone());
+                return Ok(mounted);
             }
             (None, _) => "the workspace is not mounted".to_string(),
             (Some(down), _) => down,
@@ -246,18 +287,27 @@ impl WorkspaceMount {
         let Some(wanted) = self.wanted.clone() else {
             return Ok(None);
         };
-        let Some(died) = self.down().await? else {
+        let down = self.down().await?;
+        let lost = match &self.mounted {
+            Some(mounted) if down.is_none() => mounted.lost().await,
+            _ => None,
+        };
+        let Some(why) = down.or(lost) else {
             return Ok(None);
         };
         if self.ended {
-            return Err(anyhow!("{died}; the VM is terminating"));
+            return Err(anyhow!("{why}; the VM is terminating"));
         }
-        self.mounted = None;
-        eprintln!("byeol: {died}; mounting again");
-        let mounted = start(wanted).await.with_context(|| died.clone())?;
+        eprintln!("byeol: {why}; mounting again");
+        if let Some(mut old) = self.mounted.take() {
+            if old.child.try_wait()?.is_none() {
+                old.discard().await;
+            }
+        }
+        let mounted = start(wanted).await.with_context(|| why.clone())?;
         self.mounted = Some(mounted);
 
-        Ok(Some(died))
+        Ok(Some(why))
     }
 }
 
@@ -334,6 +384,7 @@ pub async fn mount(ws: &Workspace) -> anyhow::Result<Mount> {
             return Ok(Mount {
                 point,
                 token_file,
+                client: BYEOL_BINARY.into(),
                 child,
                 log,
                 signalled: false,
@@ -357,9 +408,9 @@ pub async fn mount(ws: &Workspace) -> anyhow::Result<Mount> {
 }
 
 /// The `byeol mount` command for `ws` at `point`, reading its token from `token_file` and
-/// caching under `state_dir`. The environment is cleared, so nothing inherited rides along.
+/// caching under `state_dir`.
 pub fn mount_command(ws: &Workspace, point: &str, token_file: &Path, state_dir: &Path) -> Command {
-    let mut cmd = Command::new(BYEOL_BINARY);
+    let mut cmd = client_command(Path::new(BYEOL_BINARY));
     cmd.arg("mount").arg("--server").arg(&ws.byeol.server);
     if ws.byeol.tls {
         cmd.arg("--tls");
@@ -372,11 +423,19 @@ pub fn mount_command(ws: &Workspace, point: &str, token_file: &Path, state_dir: 
         .arg("--cache-dir")
         .arg(state_dir.join(format!("{}.cache", ws.namespace)))
         .arg(point)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .stdin(Stdio::null())
         // Its own group: a signal meant for the server's group must not end the mount uncleanly.
         .process_group(0);
+
+    cmd
+}
+
+/// A command of the byeol program `client`. The environment is cleared, so nothing inherited rides
+/// along, and every command looks for a mount's socket in the same place.
+fn client_command(client: &Path) -> Command {
+    let mut cmd = Command::new(client);
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdin(Stdio::null());
 
     cmd
 }
@@ -409,8 +468,10 @@ pub async fn unmount(mount: &mut Mount) -> anyhow::Result<()> {
 
 /// Run `sync` on `point` until it succeeds or `wait` runs out. A failed sync leaves the changes
 /// queued in the client, so it is tried again. One that has not returned is still in the
-/// client's queue, so it is waited on, not sent again.
-async fn flush_with(point: &str, wait: Duration, sync: SyncFn) -> anyhow::Result<()> {
+/// client's queue, so it is waited on, not sent again. A mount that lost its place fails at once:
+/// no wait brings back what it had not sent.
+async fn flush_with(mount: &Mount, wait: Duration, sync: SyncFn) -> anyhow::Result<()> {
+    let point = &mount.point;
     let deadline = Instant::now() + wait;
     loop {
         let root = PathBuf::from(point);
@@ -425,6 +486,9 @@ async fn flush_with(point: &str, wait: Duration, sync: SyncFn) -> anyhow::Result
                 ))
             }
         };
+        if let Ok(Some(lost)) = timeout_at(deadline, mount.lost()).await {
+            return Err(anyhow!(lost));
+        }
         if Instant::now() + FLUSH_RETRY >= deadline {
             return Err(error.context(format!("flush {point} for {wait:?}")));
         }
@@ -474,7 +538,7 @@ async fn stop_with(
             "byeol mount of {point} is unmounted and still shipping"
         ))
     } else {
-        flush_with(&point, flush_wait, sync).await
+        flush_with(mount, flush_wait, sync).await
     };
     if let Err(error) = &flushed {
         eprintln!("byeol: {error:#}");
@@ -487,7 +551,13 @@ async fn stop_with(
         mount.signalled = true;
     }
     match (timeout(exit_wait, mount.child.wait()).await, flushed) {
-        (Ok(Ok(status)), _) => exited(mount, status).await,
+        (Ok(Ok(status)), flushed) => {
+            let exited = exited(mount, status).await;
+            exited.map_err(|error| match flushed {
+                Ok(()) => error,
+                Err(flush) => error.context(format!("{flush:#}")),
+            })
+        }
         (Ok(Err(error)), _) => Err(anyhow::Error::from(error).context("wait for byeol mount")),
         (Err(_), Ok(())) => Err(anyhow!(
             "byeol mount of {point} was flushed and is still running after {exit_wait:?}: what was \
@@ -865,6 +935,7 @@ mod tests {
         let mount = Mount {
             point: point.to_string_lossy().into_owned(),
             token_file: dir.join("w.token"),
+            client: dir.join("byeol"),
             child,
             log,
             signalled: false,
@@ -873,28 +944,97 @@ mod tests {
         (mount, dir)
     }
 
+    // What `byeol status` says of a mount that another writer took the disk from.
+    fn says_lost(mount: &Mount) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let status =
+            r#"{"lost": true, "read_only_reason": "3 changes had not reached the server"}"#;
+        std::fs::write(&mount.client, format!("#!/bin/sh\necho '{status}'\n")).expect("client");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&mount.client, mode).expect("chmod");
+    }
+
+    // The client lives and answers reads, but takes no write until the disk is mounted again.
+    #[tokio::test]
+    async fn a_mount_that_lost_its_place_is_mounted_again() {
+        let (mount, dir) = fake_mount("").await;
+        says_lost(&mount);
+        let pid = mount.child.id().expect("pid");
+        let mut user = Command::new("sleep")
+            .arg("30")
+            .current_dir(&mount.point)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        let mut state = WorkspaceMount {
+            wanted: Some(workspace(false)),
+            mounted: Some(mount),
+            ended: false,
+        };
+        let (again, other) = fake_mount("").await;
+        let why = state.ready_with(|_| async move { Ok(again) }).await;
+        let ended = user.try_wait().expect("user").is_some();
+        let settled = state.ready_with(|_| async { Err(anyhow!("again")) }).await;
+        for dir in [dir, other] {
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+        let why = why.expect("mounted again").expect("why");
+
+        assert!(why.contains("were lost"), "{why}");
+        assert!(why.contains("3 changes"), "{why}");
+        assert!(ended, "a process kept the old mount");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(settled.expect("the new one is fine"), None);
+    }
+
+    // Those writes are gone: waiting for them only runs out the hook's time.
+    #[tokio::test]
+    async fn a_lost_mount_is_not_waited_for_and_says_so() {
+        let (mut mount, dir) = fake_mount("exit 1").await;
+        says_lost(&mount);
+        let wait = Duration::from_secs(5);
+        let started = Instant::now();
+        let flushed = flush_with(&mount, wait, sync_refused).await;
+        let unmounted = unmount_with(&mut mount, wait, wait, sync_refused).await;
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        for result in [flushed, unmounted] {
+            let error = format!("{:#}", result.expect_err("lost"));
+            assert!(error.contains("were lost"), "{error}");
+        }
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
     #[tokio::test]
     async fn a_flush_the_client_confirms_succeeds() {
-        assert!(flush_with("/", SHORT, sync_ok).await.is_ok());
+        let (mount, dir) = fake_mount("").await;
+        let flushed = flush_with(&mount, SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        flushed.expect("confirmed");
     }
 
     #[tokio::test]
     async fn a_flush_the_server_refuses_is_retried_then_fails() {
+        let (mount, dir) = fake_mount("").await;
         let started = Instant::now();
-        let error = flush_with("/w", SHORT, sync_refused)
-            .await
-            .expect_err("refused");
+        let flushed = flush_with(&mount, SHORT, sync_refused).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = format!("{:#}", flushed.expect_err("refused"));
 
         assert!(started.elapsed() >= FLUSH_RETRY);
-        assert!(format!("{error:#}").contains("flush /w"));
+        assert!(error.contains(&format!("flush {}", mount.point)), "{error}");
     }
 
     #[tokio::test]
     async fn a_flush_that_never_returns_fails_at_its_deadline() {
+        let (mount, dir) = fake_mount("").await;
         let started = Instant::now();
-        let error = flush_with("/w", SHORT, sync_hangs)
-            .await
-            .expect_err("timed out");
+        let flushed = flush_with(&mount, SHORT, sync_hangs).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let error = flushed.expect_err("timed out");
 
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(format!("{error:#}").contains("did not confirm"));

@@ -132,8 +132,9 @@ pub struct ExecResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<burst::BurstTotals>,
 
-    /// Why the workspace had to be mounted again before this run: its client had died. What an
-    /// earlier run wrote and never synced may be lost. Filled in by the server.
+    /// Why the workspace had to be mounted again before this run: its client had died, or had lost
+    /// its place on the disk to another writer. What an earlier run wrote and never synced may be
+    /// lost, and is in the second case. Filled in by the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remounted: Option<String>,
 }
