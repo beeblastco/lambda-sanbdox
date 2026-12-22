@@ -238,7 +238,8 @@ async fn ok_hook() -> StatusCode {
 
 /// `/run` — mount the workspace's Byeol disk (if the payload carries one). A mount
 /// failure returns 500 so the platform fails the run rather than dropping the agent
-/// into an unmounted local directory where writes would be silently lost.
+/// into an unmounted local directory where writes would be silently lost. Asked again for the
+/// same workspace it answers 200; for another one, or with another token, 409.
 async fn run_hook(State(state): State<AppState>, body: String) -> (StatusCode, String) {
     let workspace = match mount::parse_payload(&body) {
         Ok(Some(ws)) => ws,
@@ -246,10 +247,14 @@ async fn run_hook(State(state): State<AppState>, body: String) -> (StatusCode, S
         Err(e) => return hook_failed("/run", e),
     };
     match mount_workspace(&state, workspace).await {
-        Ok(point) => {
+        Ok(Some(point)) => {
             eprintln!("/run: mounted workspace at {point}");
             (StatusCode::OK, String::new())
         }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            "this VM already runs another workspace, or this one with another token".to_string(),
+        ),
         Err(e) => hook_failed("/run", e),
     }
 }
@@ -279,20 +284,24 @@ async fn put_token_handler(
 
 /// Mount `workspace` unless it is mounted already. Holds the exec lock so no exec runs before
 /// the mount is up, and runs on its own task so a caller that hangs up cannot stop it halfway.
-async fn mount_workspace(state: &AppState, workspace: Workspace) -> anyhow::Result<String> {
+/// None when the VM runs another workspace.
+async fn mount_workspace(state: &AppState, workspace: Workspace) -> anyhow::Result<Option<String>> {
     let state = state.clone();
     let task = tokio::spawn(async move {
         let _exec = state.exec_lock.lock().await;
         let mut current = state.workspace.lock().await;
+        if current.conflicts(&workspace) {
+            return Ok(None);
+        }
         if let Some(mounted) = &current.mounted {
-            return Ok(mounted.point.clone());
+            return Ok(Some(mounted.point.clone()));
         }
         current.wanted = Some(workspace.clone());
         let mounted = mount::mount(&workspace).await?;
         let point = mounted.point.clone();
         current.mounted = Some(mounted);
 
-        Ok(point)
+        Ok(Some(point))
     });
 
     task.await?
@@ -300,12 +309,11 @@ async fn mount_workspace(state: &AppState, workspace: Workspace) -> anyhow::Resu
 
 /// `/suspend` — make the workspace durable on the Byeol server before the snapshot, then flush
 /// local filesystem buffers. The mount reconnects by itself after resume. Answers 500 when the
-/// server did not confirm the changes, so the platform is not told it may snapshot them safely.
+/// server did not confirm the changes, or the workspace's mount is gone, so the platform is not
+/// told it may snapshot them safely.
 async fn suspend_hook(State(state): State<AppState>) -> (StatusCode, String) {
-    if let Some(mounted) = &state.workspace.lock().await.mounted {
-        if let Err(e) = mount::flush(&mounted.point).await {
-            return hook_failed("/suspend", e);
-        }
+    if let Err(e) = state.workspace.lock().await.flush().await {
+        return hook_failed("/suspend", e);
     }
     flush();
 

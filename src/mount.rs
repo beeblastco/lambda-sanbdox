@@ -178,6 +178,67 @@ impl WorkspaceMount {
         Ok(true)
     }
 
+    /// Before `/suspend`: make everything written to the workspace durable on the server. Ok only
+    /// when the client confirmed it, or no workspace is wanted.
+    pub async fn flush(&mut self) -> anyhow::Result<()> {
+        self.flush_with(SUSPEND_FLUSH_WAIT, sync_root).await
+    }
+
+    /// True when `/run` asked for another workspace before, or for this one with another token
+    /// than its mount has.
+    pub fn conflicts(&self, asked: &Workspace) -> bool {
+        let place = |ws: &Workspace| {
+            let point = mount_point(&ws.root, &ws.namespace);
+            let byeol = &ws.byeol;
+            (point, byeol.server.clone(), byeol.tls, byeol.disk.clone())
+        };
+
+        self.wanted.as_ref().is_some_and(|wanted| {
+            let retoken = self.mounted.is_some() && wanted.byeol.token != asked.byeol.token;
+            retoken || place(wanted) != place(asked)
+        })
+    }
+
+    async fn flush_with(&mut self, wait: Duration, sync: SyncFn) -> anyhow::Result<()> {
+        if self.wanted.is_none() {
+            return Ok(());
+        }
+        let point = self.served().await?;
+        flush_with(&point, wait, sync).await?;
+
+        // A client that went meanwhile left a bare directory, whose sync says nothing.
+        self.served().await.map(|_| ())
+    }
+
+    /// Where the workspace is mounted, an error when its client died or its point is bare.
+    async fn served(&mut self) -> anyhow::Result<String> {
+        let down = match (self.down().await?, &self.mounted) {
+            (None, Some(mounted)) if is_mounted(&mounted.point).await => {
+                return Ok(mounted.point.clone());
+            }
+            (None, _) => "the workspace is not mounted".to_string(),
+            (Some(down), _) => down,
+        };
+
+        Err(anyhow!("{down}: what it had not sent may be lost"))
+    }
+
+    /// Why no client serves the workspace: none was started, or it died. None while one runs.
+    async fn down(&mut self) -> anyhow::Result<Option<String>> {
+        let Some(mounted) = self.mounted.as_mut() else {
+            return Ok(Some("the workspace is not mounted".to_string()));
+        };
+        if let Some(status) = mounted.child.try_wait()? {
+            return Ok(Some(format!(
+                "byeol mount of {} ended ({status}): {}",
+                mounted.point,
+                log_tail(&mounted.log).await
+            )));
+        }
+
+        Ok(None)
+    }
+
     async fn ready_with<F: Future<Output = anyhow::Result<Mount>>>(
         &mut self,
         start: impl FnOnce(Workspace) -> F,
@@ -185,16 +246,8 @@ impl WorkspaceMount {
         let Some(wanted) = self.wanted.clone() else {
             return Ok(None);
         };
-        let died = match self.mounted.as_mut() {
-            None => "the workspace is not mounted".to_string(),
-            Some(mounted) => match mounted.child.try_wait()? {
-                None => return Ok(None),
-                Some(status) => format!(
-                    "byeol mount of {} ended ({status}): {}",
-                    mounted.point,
-                    log_tail(&mounted.log).await
-                ),
-            },
+        let Some(died) = self.down().await? else {
+            return Ok(None);
         };
         if self.ended {
             return Err(anyhow!("{died}; the VM is terminating"));
@@ -343,12 +396,6 @@ pub fn write_token(path: &Path, token: &str) -> anyhow::Result<()> {
     std::fs::rename(&next, path).with_context(|| format!("replace {}", path.display()))?;
 
     Ok(())
-}
-
-/// Make everything written to the mount durable on the server before `/suspend` returns. Ok only
-/// when the client confirmed it; an error means changes may sit only in the client's backlog.
-pub async fn flush(point: &str) -> anyhow::Result<()> {
-    flush_with(point, SUSPEND_FLUSH_WAIT, sync_root).await
 }
 
 /// Flush, then ask `byeol mount` to unmount (SIGTERM) and wait for it to exit. Ok only when the
@@ -996,6 +1043,65 @@ mod tests {
         for dir in [dir, other] {
             std::fs::remove_dir_all(&dir).expect("cleanup");
         }
+    }
+
+    // A sync of the bare directory a dead client leaves says nothing about what it held.
+    #[tokio::test]
+    async fn a_suspend_without_a_live_mount_fails() {
+        let (mount, dir) = fake_mount("").await;
+        let pid = mount.child.id().expect("pid") as libc::pid_t;
+        let mut state = WorkspaceMount::default();
+        state.flush_with(SHORT, sync_ok).await.expect("stateless");
+        state.wanted = Some(workspace(false));
+        let missing = state.flush_with(SHORT, sync_ok).await;
+        state.mounted = Some(mount);
+        let unmounted = state.flush_with(SHORT, sync_ok).await;
+
+        state.mounted.as_mut().expect("mount").point = "/".to_string();
+        state.flush_with(SHORT, sync_ok).await.expect("mounted");
+
+        // SAFETY: kill only signals the stand-in this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let child = &mut state.mounted.as_mut().expect("mount").child;
+        child.wait().await.expect("dead");
+        let dead = state.flush_with(SHORT, sync_ok).await;
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        for (result, why) in [
+            (missing, "is not mounted"),
+            (unmounted, "is not mounted"),
+            (dead, "signal: 9"),
+        ] {
+            let error = format!("{:#}", result.expect_err(why));
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    // The VM serves one workspace: another one must not be told that it is mounted.
+    #[tokio::test]
+    async fn a_second_run_for_another_workspace_conflicts() {
+        let mut state = WorkspaceMount::default();
+        let first = workspace(false);
+        assert!(!state.conflicts(&first));
+        state.wanted = Some(first.clone());
+        assert!(!state.conflicts(&first));
+
+        let mut namespace = first.clone();
+        namespace.namespace = NS.replace('0', "1");
+        let mut disk = first.clone();
+        disk.byeol.disk = "other".to_string();
+        let mut token = first.clone();
+        token.byeol.token = "v1.other.mac".to_string();
+        assert!(state.conflicts(&namespace));
+        assert!(state.conflicts(&disk));
+        assert!(state.conflicts(&workspace(true)));
+        assert!(!state.conflicts(&token), "nothing runs on the first token");
+
+        let (mount, dir) = fake_mount("").await;
+        state.mounted = Some(mount);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(!state.conflicts(&first));
+        assert!(state.conflicts(&token));
     }
 
     // Whoever keeps the client busy may have written after the flush: only a clean exit says that

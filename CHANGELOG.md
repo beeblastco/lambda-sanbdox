@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asked for a workspace, a namespaced exec whose mount died mounts it again first and
   says so in `remounted`, or answers 409 with `"error": "workspace_unmounted"` and runs
   nothing. The token file goes only once the client has exited, and `/run` refuses a
-  namespace that `/exec` would.
+  namespace that `/exec` would, and answers 409 when the VM already runs another
+  workspace. `/suspend` answers 500 when the workspace's mount is gone.
 
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.
