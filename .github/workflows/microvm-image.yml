@@ -14,10 +14,12 @@ name: MicroVM image
 #   vars.MICROVM_BUILD_ROLE_ARN       SST: MICROVM_BUILD_ROLE_ARN
 #   vars.AWS_ACCOUNT_ID               account id (for the image ARN)
 # Optional:
-#   vars.MICROVM_IMAGE_NAME           defaults to "lambda-microvm-agent-sandbox"
 #   vars.MICROVM_BASE_IMAGE_ARN       defaults to the newest managed al2023 base
 #
 # Until those are set the job is skipped, so merging this workflow is safe.
+#
+# The image name is fixed below. Broods stages start the newest version of a name, so an image
+# that needs another Broods core gets a new name here, never a new version of the old one.
 
 on:
   workflow_dispatch:
@@ -81,7 +83,7 @@ jobs:
           BUCKET: ${{ vars.MICROVM_ARTIFACT_BUCKET }}
           BUILD_ROLE: ${{ vars.MICROVM_BUILD_ROLE_ARN }}
           ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-          IMAGE_NAME: ${{ vars.MICROVM_IMAGE_NAME || 'lambda-microvm-agent-sandbox' }}
+          IMAGE_NAME: lambda-microvm-file-system
           BASE_OVERRIDE: ${{ vars.MICROVM_BASE_IMAGE_ARN }}
           VARIANT: ${{ matrix.variant }}
         run: |

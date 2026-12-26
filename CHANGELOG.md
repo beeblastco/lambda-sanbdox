@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exec that names another folder than the one mounted. `POST /workspace/end` ends the
   running exec, saves the workspace and unmounts it before a release, also in a VM
   without a workspace (`{"root"}`).
+- **BREAKING: the MicroVM images are named `lambda-microvm-file-system`,** with `-browser`
+  and `-obscura`. A Broods core from before the file system starts the newest version of the
+  old name, and these images refuse its mount. The name is in `microvm-image.yml`; the
+  repository variable `MICROVM_IMAGE_NAME` is not read any more. The old images stay as they are.
 
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.

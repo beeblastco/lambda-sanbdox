@@ -244,22 +244,22 @@ the manual equivalent:
 ```bash
 # 1. Package the code artifact (Dockerfile at the zip root + everything it COPYs)
 zip -r artifact.zip Dockerfile Cargo.toml Cargo.lock src
-aws s3 cp artifact.zip "s3://${ARTIFACT_BUCKET}/microvm-images/lambda-microvm-agent-sandbox/$(git rev-parse --short HEAD).zip"
+aws s3 cp artifact.zip "s3://${ARTIFACT_BUCKET}/microvm-images/lambda-microvm-file-system/$(git rev-parse --short HEAD).zip"
 
 # 2. Create (first time) the image, declaring the lifecycle hooks on port 9000
 aws lambda-microvms create-microvm-image \
-  --name lambda-microvm-agent-sandbox \
+  --name lambda-microvm-file-system \
   --base-image-arn "$(aws lambda-microvms list-managed-microvm-images \
       --query 'reverse(sort_by(managedMicrovmImages,&imageArn))[0].imageArn' --output text)" \
   --build-role-arn "$MICROVM_BUILD_ROLE_ARN" \
-  --code-artifact '{"uri":"s3://.../lambda-microvm-agent-sandbox/<sha>.zip"}' \
+  --code-artifact '{"uri":"s3://.../lambda-microvm-file-system/<sha>.zip"}' \
   --hooks '{"port":9000,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":120},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":30,"resume":"ENABLED","resumeTimeoutInSeconds":10,"suspend":"ENABLED","suspendTimeoutInSeconds":10,"terminate":"ENABLED","terminateTimeoutInSeconds":10}}'
 
 # 3. Ship new code as a new version
 aws lambda-microvms update-microvm-image \
-  --image-identifier "arn:aws:lambda:<region>:<account>:microvm-image:lambda-microvm-agent-sandbox" \
+  --image-identifier "arn:aws:lambda:<region>:<account>:microvm-image:lambda-microvm-file-system" \
   --base-image-arn "<base>" --build-role-arn "$MICROVM_BUILD_ROLE_ARN" \
-  --code-artifact '{"uri":"s3://.../lambda-microvm-agent-sandbox/<sha>.zip"}' --hooks '<same as above>'
+  --code-artifact '{"uri":"s3://.../lambda-microvm-file-system/<sha>.zip"}' --hooks '<same as above>'
 ```
 
 The build role, artifact bucket, and execution role must exist in the same region
