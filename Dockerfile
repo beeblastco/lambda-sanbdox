@@ -14,12 +14,12 @@ RUN cargo build --release --locked --bin sandbox-server
 # ─── File system stage ───
 #
 # The file system client the /run hook mounts workspaces with: the release asset for this arch,
-# checked against the sha256 pinned here. It must run on this base's glibc (2.34), so build it
-# on AL2023 or statically. To test a local build, put it in a directory as `file-system` and replace
-# this stage: docker buildx build --build-context file-system=<that directory> .
+# checked against the sha256 pinned here. It is built on AL2023, so it runs on this base's glibc
+# (2.34). To test a local AL2023 build, put it in a directory as `file-system` and replace this stage:
+# docker buildx build --build-context file-system=<that directory> .
 FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS file-system
 
-ARG FILE_SYSTEM_VERSION=v0.1.0
+ARG FILE_SYSTEM_VERSION=v0.2.0
 ARG FILE_SYSTEM_SHA256_AARCH64=
 ARG FILE_SYSTEM_SHA256_X86_64=
 RUN ARCH=$(uname -m) \
