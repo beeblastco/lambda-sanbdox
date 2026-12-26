@@ -9,7 +9,7 @@
 //!     `POST /workspace/end` stops the running exec and saves the workspace before a release.
 //!     `POST /services` sets the services the server keeps running.
 //!   - **:9000** — the lifecycle hooks Lambda calls (`/run` mounts the workspace's
-//!     Byeol disk; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
+//!     file system disk; `/suspend`/`/terminate` flush it). Configured via `--hooks` at
 //!     image-create time; both ports must be `EXPOSE`d in the Dockerfile.
 
 use std::sync::Arc;
@@ -268,7 +268,7 @@ async fn ok_hook() -> StatusCode {
     StatusCode::OK
 }
 
-/// `/run` — mount the workspace's Byeol disk (if the payload carries one). A mount
+/// `/run` — mount the workspace's file system disk (if the payload carries one). A mount
 /// failure returns 500 so the platform fails the run rather than dropping the agent
 /// into an unmounted local directory where writes would be silently lost. Asked again for the
 /// same workspace it answers 200; for another one, or with another token, 409.
@@ -317,7 +317,7 @@ async fn put_token_handler(
 
 /// `POST /workspace/end` — for a harness that deletes the VM next: stop the running exec after
 /// `EXEC_GRACE`, then what else uses the workspace, save it and take it down. Never waits for that
-/// exec to end by itself. Answers like `/exec`, with what `byeol session down --json` said. The VM
+/// exec to end by itself. Answers like `/exec`, with what `file-system session down --json` said. The VM
 /// is not over: when something could not be saved and it is kept, the next exec mounts again. Runs
 /// on its own task so a caller that hangs up cannot stop it halfway.
 async fn end_handler(State(state): State<AppState>, body: String) -> Response {
@@ -367,7 +367,7 @@ async fn mount_workspace(state: &AppState, workspace: Workspace) -> anyhow::Resu
     task.await?
 }
 
-/// `/suspend` — make the workspace durable on the Byeol server before the snapshot, then flush
+/// `/suspend` — make the workspace durable on the file server before the snapshot, then flush
 /// local filesystem buffers. The mount reconnects by itself after resume. Answers 500 when the
 /// server did not confirm changes that could still be saved.
 async fn suspend_hook(State(state): State<AppState>) -> (StatusCode, String) {

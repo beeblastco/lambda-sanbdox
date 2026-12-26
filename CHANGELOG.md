@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: workspaces mount from Byeol, not S3.** `/run` reads
-  `workspace.byeol` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`;
-  a payload with the old shape fails the hook. The image ships `byeol` and `fuse3`
-  instead of `mount-s3`, `fuse` and `fuse-libs`, and needs a `byeol` that knows
-  `byeol session`. `POST /workspace/credentials` is replaced by
+- **BREAKING: workspaces mount from the Broods file system, not S3.** `/run` reads
+  `workspace.fileSystem` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`;
+  a payload with the old shape fails the hook. The image ships `file-system` and `fuse3`
+  instead of `mount-s3`, `fuse` and `fuse-libs`, and needs a `file-system` that knows
+  `file-system session`. `POST /workspace/credentials` is replaced by
   `POST /workspace/token` (`{"token"}`). `/suspend` makes the workspace durable on the
   server; `/terminate` stops services, a running exec and every other user of the
   workspace, saves it and unmounts. Both answer 500 with the reason while changes are

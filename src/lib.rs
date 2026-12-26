@@ -3,12 +3,12 @@
 //! Spawns bash/python/node subprocesses in isolated workspaces, captures output,
 //! enforces timeouts, and returns structured JSON responses. `run_exec` is driven
 //! by the long-lived MicroVM HTTP server in `main.rs` (`POST /exec`). The
-//! persistent-workspace Byeol mount is set up by the `/run` lifecycle hook via the
+//! persistent-workspace file system mount is set up by the `/run` lifecycle hook via the
 //! [`mount`] module.
 //!
 //! Workspace modes:
 //!   - Persistent: `namespace` provided → uses `{workspace_root}/{namespace}`, never cleaned up.
-//!     Files persist across calls via the Byeol mount the `/run` hook established.
+//!     Files persist across calls via the file system mount the `/run` hook established.
 //!   - Ephemeral: no `namespace` → fresh /tmp/agent-workspace/<uuid>, cleaned up after.
 
 pub mod burst;
@@ -84,7 +84,7 @@ pub struct ExecRequest {
     pub code: String,
 
     /// Workspace namespace (`fs-[a-f0-9]{40}`). When set, uses a persistent workspace
-    /// at `{workspace_root}/{namespace}` backed by the MicroVM Byeol mount. When omitted,
+    /// at `{workspace_root}/{namespace}` backed by the MicroVM's file system mount. When omitted,
     /// an ephemeral /tmp workspace is used and cleaned up after the call.
     #[serde(default)]
     pub namespace: Option<String>,
@@ -356,7 +356,7 @@ async fn execute_request(
         true => mount::bash_in(workspace),
         false => Command::new("bash"),
     };
-    // `byeol session exec` goes there itself, once it knows the mount is up.
+    // `file-system session exec` goes there itself, once it knows the mount is up.
     if !req.mounted {
         command.current_dir(workspace);
     }
@@ -389,7 +389,7 @@ async fn execute_request(
     let _ = fs::remove_file(&written).await;
 
     // Hand the run's writes still in the kernel's page cache (a file a background process
-    // keeps open) to the Byeol client, which ships them within about a second, so the next
+    // keeps open) to the file system client, which ships them within about a second, so the next
     // reader on another mount or the file API sees them. Ephemeral workspaces are deleted.
     if namespaced {
         // SAFETY: sync() takes no arguments and has no failure mode; it flushes

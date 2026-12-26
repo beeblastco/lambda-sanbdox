@@ -11,28 +11,28 @@ COPY src src
 RUN cargo build --release --locked --bin sandbox-server
 
 
-# ─── Byeol stage ───
+# ─── File system stage ───
 #
-# The Byeol client the /run hook mounts workspaces with: the release asset for this arch,
+# The file system client the /run hook mounts workspaces with: the release asset for this arch,
 # checked against the sha256 pinned here. It must run on this base's glibc (2.34), so build it
-# on AL2023 or statically. To test a local build, put it in a directory as `byeol` and replace
-# this stage: docker buildx build --build-context byeol=<that directory> .
-FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS byeol
+# on AL2023 or statically. To test a local build, put it in a directory as `file-system` and replace
+# this stage: docker buildx build --build-context file-system=<that directory> .
+FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS file-system
 
-ARG BYEOL_VERSION=v0.1.0
-ARG BYEOL_SHA256_AARCH64=
-ARG BYEOL_SHA256_X86_64=
+ARG FILE_SYSTEM_VERSION=v0.1.0
+ARG FILE_SYSTEM_SHA256_AARCH64=
+ARG FILE_SYSTEM_SHA256_X86_64=
 RUN ARCH=$(uname -m) \
     && case "$ARCH" in \
-         aarch64) SHA="$BYEOL_SHA256_AARCH64" ;; \
-         x86_64) SHA="$BYEOL_SHA256_X86_64" ;; \
+         aarch64) SHA="$FILE_SYSTEM_SHA256_AARCH64" ;; \
+         x86_64) SHA="$FILE_SYSTEM_SHA256_X86_64" ;; \
          *) SHA="" ;; \
        esac \
-    && if [ -z "$SHA" ]; then echo "no byeol sha256 pinned for $ARCH: set BYEOL_SHA256_*" && exit 1; fi \
-    && curl -fsSL -o /byeol \
-       "https://github.com/beeblastco/byeol/releases/download/${BYEOL_VERSION}/byeol-${ARCH}-unknown-linux-gnu" \
-    && echo "${SHA}  /byeol" | sha256sum -c - \
-    && chmod 755 /byeol
+    && if [ -z "$SHA" ]; then echo "no file-system sha256 pinned for $ARCH: set FILE_SYSTEM_SHA256_*" && exit 1; fi \
+    && curl -fsSL -o /file-system \
+       "https://github.com/beeblastco/file-system/releases/download/${FILE_SYSTEM_VERSION}/file-system-${ARCH}-unknown-linux-gnu" \
+    && echo "${SHA}  /file-system" | sha256sum -c - \
+    && chmod 755 /file-system
 
 
 # ─── Runtime stage ───
@@ -43,7 +43,7 @@ RUN ARCH=$(uname -m) \
 FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS runtime
 
 # Toolchain the agent's bash/python/node code expects, plus fuse3 (fusermount3) and
-# util-linux (mountpoint) so the /run hook can mount the workspace with byeol.
+# util-linux (mountpoint) so the /run hook can mount the workspace with file-system.
 # Packages: git, jq, tar, gzip, unzip, which, findutils, procps-ng, util-linux,
 #           python3, python3-pip, shadow-utils, ca-certificates, fuse3, nodejs.
 RUN dnf install -y \
@@ -114,12 +114,12 @@ RUN ARCH=$(uname -m) \
     && chmod +x /usr/local/bin/rg \
     && rm -rf /tmp/rg.tar.gz "/tmp/ripgrep-${RIPGREP_VERSION}-${RG_TARGET}"
 
-# Copy the compiled server binary and the Byeol client. Running byeol fails the build when it
+# Copy the compiled server binary and the file system client. Running file-system fails the build when it
 # cannot load on this glibc or does not know `session`, instead of every mount at run time.
 COPY --from=builder /build/target/release/sandbox-server /usr/local/bin/sandbox-server
-COPY --from=byeol /byeol /usr/local/bin/byeol
-RUN chmod +x /usr/local/bin/sandbox-server /usr/local/bin/byeol \
-    && { byeol session 2>&1 || true; } | grep -q "byeol session up" \
+COPY --from=file-system /file-system /usr/local/bin/file-system
+RUN chmod +x /usr/local/bin/sandbox-server /usr/local/bin/file-system \
+    && { file-system session 2>&1 || true; } | grep -q "file-system session up" \
     && mkdir -p /tmp/agent-workspace /mnt/workspaces
 
 # The exec API (8080, proxied from external 443) and the lifecycle hooks (9000) must
@@ -130,7 +130,7 @@ EXPOSE 8080 9000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
     CMD curl -fsS http://localhost:8080/healthz || exit 1
 
-# Stays root: byeol needs CAP_SYS_ADMIN for FUSE, and the MicroVM is the isolation boundary.
+# Stays root: file-system needs CAP_SYS_ADMIN for FUSE, and the MicroVM is the isolation boundary.
 # checkov:skip=CKV_DOCKER_3: the server mounts and unmounts FUSE workspaces, which requires root
 CMD ["/usr/local/bin/sandbox-server"]
 

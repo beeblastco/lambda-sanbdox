@@ -1,11 +1,11 @@
-//! The Byeol workspace of a MicroVM, from the `/run` lifecycle hook to `/terminate`.
+//! The file system workspace of a MicroVM, from the `/run` lifecycle hook to `/terminate`.
 //!
-//! The harness sends the workspace's Byeol disk, the server that holds it and a short-lived,
+//! The harness sends the workspace's file system disk, the server that holds it and a short-lived,
 //! disk-scoped token in the MicroVM `runHookPayload` (the body of `POST /run`). Everything the
-//! mount needs then goes through `byeol session`, which knows how the mount stands: `up` before
+//! mount needs then goes through `file-system session`, which knows how the mount stands: `up` before
 //! each namespaced exec, `flush` for `/suspend`, `down` for `/terminate`, and `exec` around every
 //! command, so none runs on the bare folder. The token is only ever in the environment of `up`.
-//! Any code the agent runs as root can still read the file `byeol` keeps it in, so the token must
+//! Any code the agent runs as root can still read the file `file-system` keeps it in, so the token must
 //! stay scoped to this one disk.
 
 use std::path::{Path, PathBuf};
@@ -24,8 +24,8 @@ pub const TOKEN_PATH: &str = "/workspace/token";
 /// Path the harness posts to before it deletes the VM.
 pub const END_PATH: &str = "/workspace/end";
 
-pub(crate) const BYEOL_BINARY: &str = "byeol";
-/// `byeol session`'s own exit codes.
+pub(crate) const FILE_SYSTEM_BINARY: &str = "file-system";
+/// `file-system session`'s own exit codes.
 const LOST: i32 = 3;
 const IN_USE: i32 = 4;
 const RETRY: i32 = 5;
@@ -45,7 +45,7 @@ pub const END_LOCK_WAIT: Duration = Duration::from_secs(33);
 const END_DOWN_WAIT: Duration = Duration::from_secs(30);
 /// How long `/terminate` gives services and a running exec to end before the last flush.
 pub const QUIET_WAIT: Duration = Duration::from_secs(2);
-/// What `byeol session` may take past its own `--timeout`.
+/// What `file-system session` may take past its own `--timeout`.
 const ANSWER_SLACK: Duration = Duration::from_secs(1);
 
 /// Body of `POST /aws/lambda-microvms/runtime/v1/run`. Lambda does not spread what
@@ -60,18 +60,19 @@ pub struct RunHookPayload {
     pub run_hook_payload: Option<serde_json::Value>,
 }
 
-/// The workspace `/run` mounts: Byeol disk `byeol.disk` at `{root}/{namespace}`.
+/// The workspace `/run` mounts: disk `fileSystem.disk` at `{root}/{namespace}`.
 #[derive(Clone, Deserialize)]
 pub struct Workspace {
     pub namespace: String,
     pub root: String,
-    pub byeol: Byeol,
+    #[serde(rename = "fileSystem")]
+    pub file_system: FileSystem,
 }
 
 /// How to reach the disk. No `Debug`, so the token cannot reach a log by accident.
 #[derive(Clone, Deserialize)]
-pub struct Byeol {
-    /// `host:port` of the Byeol server.
+pub struct FileSystem {
+    /// `host:port` of the file server.
     pub server: String,
     #[serde(default)]
     pub tls: bool,
@@ -100,7 +101,7 @@ pub struct Notice {
     pub text: String,
 }
 
-/// What `byeol session` says about the mount.
+/// What `file-system session` says about the mount.
 #[derive(Deserialize)]
 struct Answer {
     error: Option<String>,
@@ -125,10 +126,10 @@ pub struct NotReady {
     pub why: String,
 }
 
-/// The workspace `/run` asked for. Byeol survives the suspend snapshot and reconnects on its own,
+/// The workspace `/run` asked for. Its mount survives the suspend snapshot and reconnects on its own,
 /// so `/resume` has nothing to do.
 pub struct WorkspaceMount {
-    /// The `byeol` program that holds the mount.
+    /// The `file-system` program that holds the mount.
     client: PathBuf,
     /// With the latest token the harness sent.
     wanted: Option<Workspace>,
@@ -141,7 +142,7 @@ pub struct WorkspaceMount {
 impl Default for WorkspaceMount {
     fn default() -> Self {
         WorkspaceMount {
-            client: BYEOL_BINARY.into(),
+            client: FILE_SYSTEM_BINARY.into(),
             wanted: None,
             mounted: false,
             ended: false,
@@ -191,11 +192,11 @@ impl WorkspaceMount {
     /// Takes a fresh token, and hands it to the mount. A mount that cannot take it now gets it with
     /// the next exec. None when the VM has no workspace.
     pub async fn renew(&mut self, token: &str) -> Option<Ready> {
-        self.wanted.as_mut()?.byeol.token = token.to_string();
+        self.wanted.as_mut()?.file_system.token = token.to_string();
         let renewed = self.up(None, RENEW_WAIT).await;
 
         Some(renewed.unwrap_or_else(|refused| {
-            eprintln!("byeol: the new token waits: {}", refused.why);
+            eprintln!("file-system: the new token waits: {}", refused.why);
             Ready::default()
         }))
     }
@@ -221,13 +222,13 @@ impl WorkspaceMount {
 
     /// For a harness that deletes the VM next: `end` with more time, for every mount under the
     /// workspace's root, or under `root` in a VM without one. The exit code and output of
-    /// `byeol session`; the VM serves on when it is kept.
+    /// `file-system session`; the VM serves on when it is kept.
     pub async fn release(&self, root: Option<&str>) -> anyhow::Result<Output> {
         let own = self.wanted.as_ref().map(|wanted| wanted.root.as_str());
         let root = own.or(root).context("this VM has no workspace")?;
         let args = ["down", "--stop-users", "10", "--all", root];
 
-        self.byeol(&args, None, END_DOWN_WAIT, None).await
+        self.file_system(&args, None, END_DOWN_WAIT, None).await
     }
 
     /// Where the workspace belongs, mounted or not.
@@ -239,17 +240,17 @@ impl WorkspaceMount {
 
     fn conflicts(&self, asked: &Workspace) -> bool {
         let place = |ws: &Workspace| {
-            let byeol = &ws.byeol;
+            let file_system = &ws.file_system;
             (
                 mount_point(&ws.root, &ws.namespace),
-                byeol.server.clone(),
-                byeol.tls,
-                byeol.disk.clone(),
+                file_system.server.clone(),
+                file_system.tls,
+                file_system.disk.clone(),
             )
         };
 
         self.wanted.as_ref().is_some_and(|wanted| {
-            let retoken = self.mounted && wanted.byeol.token != asked.byeol.token;
+            let retoken = self.mounted && wanted.file_system.token != asked.file_system.token;
             retoken || place(wanted) != place(asked)
         })
     }
@@ -263,10 +264,13 @@ impl WorkspaceMount {
             return Ok(Ready::default());
         };
         let ack = ack.map(|id| id.to_string());
-        let mut args = vec!["up", "--server", &wanted.byeol.server];
-        args.extend(wanted.byeol.tls.then_some("--tls"));
+        let mut args = vec!["up", "--server", &wanted.file_system.server];
+        args.extend(wanted.file_system.tls.then_some("--tls"));
         args.extend(ack.iter().flat_map(|id| ["--ack", id]));
-        let (code, answer) = match self.session(&args, wait, Some(&wanted.byeol.token)).await {
+        let (code, answer) = match self
+            .session(&args, wait, Some(&wanted.file_system.token))
+            .await
+        {
             Ok(answered) => answered,
             Err(error) => {
                 // A mount that is slow to answer may still hold unsaved writes.
@@ -310,10 +314,10 @@ impl WorkspaceMount {
         wait: Duration,
         token: Option<&str>,
     ) -> anyhow::Result<(i32, Answer)> {
-        let output = self.byeol(args, self.point(), wait, token).await?;
+        let output = self.file_system(args, self.point(), wait, token).await?;
         let answer = serde_json::from_slice(&output.stdout).map_err(|_| {
             anyhow!(
-                "this image has no byeol that knows `byeol session` ({}): {}",
+                "this image has no file-system that knows `file-system session` ({}): {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )
@@ -322,9 +326,9 @@ impl WorkspaceMount {
         Ok((output.status.code().unwrap_or(-1), answer))
     }
 
-    /// `byeol session <args> [<mount point>]`. The environment is cleared, so nothing inherited
+    /// `file-system session <args> [<mount point>]`. The environment is cleared, so nothing inherited
     /// rides along, and the token never becomes an argument.
-    async fn byeol(
+    async fn file_system(
         &self,
         args: &[&str],
         point: Option<String>,
@@ -339,14 +343,14 @@ impl WorkspaceMount {
             .args(point)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .envs(token.map(|token| ("BYEOL_TOKEN", token)))
+            .envs(token.map(|token| ("FILE_SYSTEM_TOKEN", token)))
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
         timeout(wait + ANSWER_SLACK, command.output())
             .await
-            .with_context(|| format!("byeol session did not answer within {wait:?}"))?
-            .context("this image has no byeol to mount the workspace with")
+            .with_context(|| format!("file-system session did not answer within {wait:?}"))?
+            .context("this image has no file-system to mount the workspace with")
     }
 }
 
@@ -359,10 +363,10 @@ impl Answer {
     }
 }
 
-/// A bash that runs in the workspace mounted at `point`, or nowhere: `byeol session exec` answers
+/// A bash that runs in the workspace mounted at `point`, or nowhere: `file-system session exec` answers
 /// 125 when it is not mounted.
 pub fn bash_in(point: &Path) -> Command {
-    let mut command = Command::new(BYEOL_BINARY);
+    let mut command = Command::new(FILE_SYSTEM_BINARY);
     command
         .args(["session", "exec"])
         .arg(point)
@@ -422,8 +426,8 @@ mod tests {
         Workspace {
             namespace: NS.to_string(),
             root: "/mnt/workspaces".to_string(),
-            byeol: Byeol {
-                server: "byeol.example.com:7000".to_string(),
+            file_system: FileSystem {
+                server: "file-system.example.com:7000".to_string(),
                 tls,
                 disk: NS.to_string(),
                 token: "v1.claims.mac".to_string(),
@@ -451,13 +455,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_byeol_workspace_payload() {
+    fn parses_a_file_system_workspace_payload() {
         let body = serde_json::json!({
             "workspace": {
                 "namespace": NS,
                 "root": "/mnt/workspaces",
-                "byeol": {
-                    "server": "byeol.example.com:443",
+                "fileSystem": {
+                    "server": "file-system.example.com:443",
                     "tls": true,
                     "disk": format!("{NS}-0123456789abcdef0123"),
                     "token": "v1.a.b"
@@ -468,10 +472,10 @@ mod tests {
         .to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
 
-        assert_eq!(ws.byeol.server, "byeol.example.com:443");
-        assert!(ws.byeol.tls);
-        assert_eq!(ws.byeol.disk, format!("{NS}-0123456789abcdef0123"));
-        assert_eq!(ws.byeol.token, "v1.a.b");
+        assert_eq!(ws.file_system.server, "file-system.example.com:443");
+        assert!(ws.file_system.tls);
+        assert_eq!(ws.file_system.disk, format!("{NS}-0123456789abcdef0123"));
+        assert_eq!(ws.file_system.token, "v1.a.b");
         assert_eq!(
             mount_point(&ws.root, &ws.namespace),
             format!("/mnt/workspaces/{NS}")
@@ -488,7 +492,7 @@ mod tests {
         ] {
             let workspace = serde_json::json!({ "workspace": {
                 "namespace": namespace, "root": "/w",
-                "byeol": { "server": "h:1", "disk": "d", "token": "t" },
+                "fileSystem": { "server": "h:1", "disk": "d", "token": "t" },
             } });
             let nested = serde_json::json!({ "runHookPayload": workspace.to_string() });
             for body in [workspace.to_string(), nested.to_string()] {
@@ -500,15 +504,15 @@ mod tests {
 
     #[test]
     fn tls_defaults_to_off() {
-        let body = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/w","byeol":{"server":"10.0.0.1:7000","disk":"fs-abc","token":"t"}}}"#;
+        let body = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/w","fileSystem":{"server":"10.0.0.1:7000","disk":"fs-abc","token":"t"}}}"#;
         let ws = parse_payload(body).expect("parse").expect("workspace");
 
-        assert!(!ws.byeol.tls);
+        assert!(!ws.file_system.tls);
     }
 
     // The old mount-s3 shape must fail the hook, not mount nothing and answer 200.
     #[test]
-    fn a_payload_without_byeol_fails_loudly() {
+    fn a_payload_without_file_system_fails_loudly() {
         let body = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/w","mount":{"bucket":"b","prefix":"fs-abc/"}}}"#;
 
         assert!(parse_payload(body).is_err());
@@ -525,12 +529,12 @@ mod tests {
     // workspace mount into a silent no-op that still answered 200.
     #[test]
     fn parses_the_payload_lambda_nests_as_a_string() {
-        let inner = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/mnt/workspaces","byeol":{"server":"h:1","disk":"fs-abc","token":"t"}}}"#;
+        let inner = r#"{"workspace":{"namespace":"fs-0123456789abcdef0123456789abcdef01234567","root":"/mnt/workspaces","fileSystem":{"server":"h:1","disk":"fs-abc","token":"t"}}}"#;
         let body =
             serde_json::json!({ "microvmId": "microvm-1", "runHookPayload": inner }).to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
 
-        assert_eq!(ws.byeol.server, "h:1");
+        assert_eq!(ws.file_system.server, "h:1");
         assert_eq!(
             mount_point(&ws.root, &ws.namespace),
             format!("/mnt/workspaces/{NS}")
@@ -545,14 +549,14 @@ mod tests {
                 "workspace": {
                     "namespace": NS,
                     "root": "/mnt/workspaces",
-                    "byeol": { "server": "h:1", "disk": "fs-abc", "token": "t" }
+                    "fileSystem": { "server": "h:1", "disk": "fs-abc", "token": "t" }
                 }
             }
         })
         .to_string();
         let ws = parse_payload(&body).expect("parse").expect("workspace");
 
-        assert_eq!(ws.byeol.disk, "fs-abc");
+        assert_eq!(ws.file_system.disk, "fs-abc");
     }
 
     #[test]
@@ -562,14 +566,15 @@ mod tests {
         assert!(parse_payload(&body).is_err());
     }
 
-    /// A `byeol` that notes how it was called and answers as `script` says.
+    /// A `file-system` that notes how it was called and answers as `script` says.
     fn fake(script: &str) -> (WorkspaceMount, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("byeol-session-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("file-system-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("root").join(NS)).expect("temp dir");
-        let client = dir.join("byeol");
+        let client = dir.join("file-system");
         let calls = dir.join("calls").display().to_string();
         let body = format!(
-            "#!/bin/sh\necho \"$BYEOL_TOKEN|$TMPDIR|$*\" >> {calls}\nsay() {{ echo \"{{\\\"error\\\": $2, \\\"notice\\\": $3}}\"; exit $1; }}\n{script}\n"
+            "#!/bin/sh\necho \"$FILE_SYSTEM_TOKEN|$TMPDIR|$*\" >> {calls}\nsay() {{ echo \"{{\\\"error\\\": $2, \\\"notice\\\": $3}}\"; exit $1; }}\n{script}\n"
         );
         std::fs::write(&client, body).expect("write the fake");
         std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -598,7 +603,7 @@ mod tests {
 
     // The token is in the environment of `up` alone, and nothing of the server's rides along.
     #[tokio::test]
-    async fn every_step_is_one_byeol_session_command() {
+    async fn every_step_is_one_file_system_session_command() {
         let (mut mount, dir) = fake("say 0 null null");
         let asked = own(&mount);
         let first = mount
@@ -612,7 +617,7 @@ mod tests {
         mount.end().await.expect("end");
         let released = mount.release(Some("/other")).await.expect("release");
 
-        let up = "session up --server byeol.example.com:7000 --tls";
+        let up = "session up --server file-system.example.com:7000 --tls";
         assert!(!first.replaced && released.status.success());
         assert_eq!(
             calls(&dir),
@@ -662,7 +667,7 @@ mod tests {
             (
                 "echo usage >&2; exit 1",
                 "workspace_unmounted",
-                "no byeol that knows `byeol session`",
+                "no file-system that knows `file-system session`",
             ),
         ] {
             let (mut mount, dir) = fake(script);
@@ -692,7 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn services_start_again_on_every_new_mount_also_after_an_up_that_timed_out() {
-        let (mut mount, dir) = fake(r#"echo "{\"fresh\": $(cat ${0%byeol}fresh)}""#);
+        let (mut mount, dir) = fake(r#"echo "{\"fresh\": $(cat ${0%file-system}fresh)}""#);
         // Its mount came up later, and services started on it.
         assert!(mount.up(None, Duration::ZERO).await.is_err());
         for fresh in [true, false] {
@@ -751,8 +756,8 @@ mod tests {
 
         let mut others = [first.clone(), first.clone(), first];
         others[0].namespace = "fs-1123456789abcdef0123456789abcdef01234567".to_string();
-        others[1].byeol.disk = "another".to_string();
-        others[2].byeol.token = "another".to_string();
+        others[1].file_system.disk = "another".to_string();
+        others[2].file_system.token = "another".to_string();
         for other in others {
             assert!(mount.run(other).await.expect("a conflict").is_none());
         }
