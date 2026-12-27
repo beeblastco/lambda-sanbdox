@@ -20,8 +20,8 @@ RUN cargo build --release --locked --bin sandbox-server
 FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:beae53e1ef51ba5643f4eacc0b681a790d8ae8ba0447a12609ebf0f3922afcc2 AS file-system
 
 ARG FILE_SYSTEM_VERSION=v0.2.0
-ARG FILE_SYSTEM_SHA256_AARCH64=
-ARG FILE_SYSTEM_SHA256_X86_64=
+ARG FILE_SYSTEM_SHA256_AARCH64=118df18f77f7f47a34b6fc932fe08e3dd80d5f8af18d3ae33f480853979d9cca
+ARG FILE_SYSTEM_SHA256_X86_64=6d975c2420f506c9b6c884c77cfbad662295bcf3dabb8d2602dee94dfaccc5b7
 RUN ARCH=$(uname -m) \
     && case "$ARCH" in \
          aarch64) SHA="$FILE_SYSTEM_SHA256_AARCH64" ;; \
