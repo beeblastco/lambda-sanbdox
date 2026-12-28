@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: workspaces mount from the Broods file system, not S3.** `/run` reads
+  `workspace.fileSystem` (`server`, `tls`, `disk`, `token`) instead of `workspace.mount`;
+  a payload with the old shape fails the hook. The image ships `file-system` and `fuse3`
+  instead of `mount-s3`, `fuse` and `fuse-libs`, and needs a `file-system` that knows
+  `file-system session`. `POST /workspace/credentials` is replaced by
+  `POST /workspace/token` (`{"token"}`). `/suspend` makes the workspace durable on the
+  server; `/terminate` stops services, a running exec and every other user of the
+  workspace, saves it and unmounts. Both answer 500 with the reason while changes are
+  not on the server. A namespaced exec mounts a dead or lost workspace again first and
+  runs only inside it. Lost writes are in `notice` until a request acknowledges them
+  with `ack`. Without a mount it answers 409 and runs nothing, with `"error"`
+  `"workspace_unavailable"` or `"workspace_unmounted"`. `/run` refuses a namespace that
+  `/exec` would, and answers 409 when the VM already runs another workspace. So does an
+  exec that names another folder than the one mounted. `POST /workspace/end` ends the
+  running exec, saves the workspace and unmounts it before a release, also in a VM
+  without a workspace (`{"root"}`).
+- **BREAKING: the MicroVM images are named `lambda-microvm-file-system`,** with `-browser`
+  and `-obscura`. A Broods core from before the file system starts the newest version of the
+  old name, and these images refuse its mount. The name is in `microvm-image.yml`; the
+  repository variable `MICROVM_IMAGE_NAME` is not read any more. The old images stay as they are.
+
 - The timeout cap is 600 s, matching the broods lambda provider. Anything over
   300 s used to fail.
 - `/exec` accepts bodies up to 16 MB. axum's 2 MB default rejected requests well

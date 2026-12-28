@@ -14,10 +14,12 @@ name: MicroVM image
 #   vars.MICROVM_BUILD_ROLE_ARN       SST: MICROVM_BUILD_ROLE_ARN
 #   vars.AWS_ACCOUNT_ID               account id (for the image ARN)
 # Optional:
-#   vars.MICROVM_IMAGE_NAME           defaults to "lambda-microvm-agent-sandbox"
 #   vars.MICROVM_BASE_IMAGE_ARN       defaults to the newest managed al2023 base
 #
 # Until those are set the job is skipped, so merging this workflow is safe.
+#
+# The image name is fixed below. Broods stages start the newest version of a name, so an image
+# that needs another Broods core gets a new name here, never a new version of the old one.
 
 on:
   workflow_dispatch:
@@ -81,7 +83,7 @@ jobs:
           BUCKET: ${{ vars.MICROVM_ARTIFACT_BUCKET }}
           BUILD_ROLE: ${{ vars.MICROVM_BUILD_ROLE_ARN }}
           ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-          IMAGE_NAME: ${{ vars.MICROVM_IMAGE_NAME || 'lambda-microvm-agent-sandbox' }}
+          IMAGE_NAME: lambda-microvm-file-system
           BASE_OVERRIDE: ${{ vars.MICROVM_BASE_IMAGE_ARN }}
           VARIANT: ${{ matrix.variant }}
         run: |
@@ -107,7 +109,7 @@ jobs:
           echo "base image: $BASE"
 
           # additionalOsCapabilities ALL is what makes the workspace mount possible:
-          # FUSE needs CAP_SYS_ADMIN, and without it mount-s3 fails with EPERM and the
+          # FUSE needs CAP_SYS_ADMIN, and without it file-system fails with EPERM and the
           # agent silently writes to the plain directory under the mount point.
           HOOKS='{"port":9000,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":120},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":30,"resume":"ENABLED","resumeTimeoutInSeconds":10,"suspend":"ENABLED","suspendTimeoutInSeconds":10,"terminate":"ENABLED","terminateTimeoutInSeconds":10}}'
           IMAGE_ARN="arn:aws:lambda:${REGION}:${ACCOUNT_ID}:microvm-image:${IMAGE_NAME}"
@@ -146,7 +148,7 @@ jobs:
             FAILED_BEFORE="None"
             aws lambda-microvms create-microvm-image \
               --name "$IMAGE_NAME" \
-              --description "AWS Lambda MicroVM agent sandbox (bash/python/node + S3 workspace mount)" \
+              --description "AWS Lambda MicroVM agent sandbox (bash/python/node + file system workspace mount)" \
               --base-image-arn "$BASE" \
               --build-role-arn "$BUILD_ROLE" \
               --code-artifact "{\"uri\":\"${URI}\"}" \
